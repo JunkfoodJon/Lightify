@@ -865,7 +865,9 @@ impl SpircTask {
             SpircCommand::ReplaceNextTracks { uris } => self.handle_replace_next_tracks(uris)?,
             SpircCommand::KeepRemovedOnNextLoad => self.keep_removed_next = true,
             SpircCommand::SkipTo { uri } => {
-                if self.connect_state.has_up_next(&uri) {
+                // A long station or chart: a row past the 80-track window is still in the
+                // list after the current track (`has_later_in_context`).
+                if self.connect_state.has_up_next(&uri) || self.connect_state.has_later_in_context(&uri) {
                     self.handle_next(Some(uri))?
                 } else {
                     warn!("skip to {uri} ignored: it isn't up next");

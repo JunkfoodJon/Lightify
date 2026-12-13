@@ -33,6 +33,19 @@ pub struct Playlist {
     /// (library thumbnails). Empty when the playlist has no cover.
     #[serde(default)]
     pub image: String,
+    /// The owner's Spotify user id (`owner` is the display name): with `collaborative`,
+    /// whether this account may add to or remove from the playlist.
+    #[serde(default)]
+    pub owner_id: String,
+    #[serde(default)]
+    pub collaborative: bool,
+}
+
+impl Playlist {
+    /// Can `user_id` change what is in it (its own, or a collaborative one)?
+    pub fn editable_by(&self, user_id: &str) -> bool {
+        self.collaborative || (!user_id.is_empty() && self.owner_id == user_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

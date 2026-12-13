@@ -312,10 +312,270 @@ async fn fetch_chart_api(genre_slug: &str, chart_kind: &str) -> Result<Vec<Beatp
     Err("Beatport API: still unauthorised after a token refresh".into())
 }
 
-/// Fetch and parse a Beatport chart for a genre slug + chart kind (tracks/hype/releases):
-/// from the catalog API, else the chart page as the plain client sees it, else the
-/// chart page through the Edge impersonation with the reused session cookies.
-pub async fn fetch_chart(
+// ── Spotify mirror playlists (primary, 2026-11) ──────────────────────────────
+//
+// Since November 2026 Cloudflare challenges every route to Beatport's own data from an
+// app (the anonymous token, the chart pages, the impersonating client with cookies), and
+// Beatport's API is partner-only. The charts come from Spotify playlists that mirror
+// them instead: Neoternon (Spotify user `amnacog`) keeps one per genre chart, "synced
+// from Beatport Top 100 charts (Updated daily)" (all 54 updated 2026-11-22). They are
+// read through Spotify's public embed page (no sign-in, no Web API quota), and their
+// rows are Spotify tracks already, so nothing has to be searched for.
+//
+// A genre or chart with no mirror is not offered (owner, 2026-11-23); `genre_list`
+// keeps every Beatport genre for slug lookups. A mirror that stops changing for
+// `MIRROR_STALE_DAYS` is treated as stale: Beatport itself is tried first, and the
+// mirror's list is still shown when that fails too.
+
+/// (genre slug, chart kind, Spotify playlist id), read from `amnacog`'s profile 2026-11-23.
+const MIRRORS: &[(&str, &str, &str)] = &[
+    ("techno-peak-time-driving/6", "tracks", "2uO2PdHNvC1YXGW8cN6TA8"),
+    ("melodic-house-techno/90", "tracks", "1iClTzJkt8IrUN82hqAMrF"),
+    ("hard-dance-hardcore-neo-rave/8", "tracks", "0IRJ0MqY4QH0Sky1eeKddG"),
+    ("hard-techno/2", "tracks", "3h2N1pfeFSwmmzEPXBPA8Z"),
+    ("techno-raw-deep-hypnotic/92", "tracks", "7qDzT8wHvBtbbzhy1L39Ac"),
+    ("trance-raw-deep-hypnotic/99", "tracks", "6cnAUkvLcoZ7rNz5ruEQKd"),
+    ("psy-trance/13", "tracks", "0r2cn9qSZAudijNNPW04ZB"),
+    ("progressive-house/15", "tracks", "5UjCTUIeGS3gkSix90ZLYl"),
+    ("minimal-deep-tech/14", "tracks", "7b079NB4U8vyUpOtwgUSdM"),
+    ("electro-classic-detroit-modern/94", "tracks", "5psLXZDhJTG1Ch74BV1RrT"),
+    ("mainstage/96", "tracks", "1NCSSZD24g2MYEaV1eZ8x4"),
+    ("140-deep-dubstep-grime/95", "tracks", "7an6952sLuiaBsXCfvCE8L"),
+    ("jackin-house/97", "tracks", "22KwMxtrIfgsdWlUqGDujM"),
+    ("organic-house/93", "tracks", "5cH7fWTgpQb6YdVUvPMH7j"),
+    ("bass-house/91", "tracks", "4fAopzLVDcirQf9jYbRSwb"),
+    ("afro-house/89", "tracks", "6NW6XlmE10Xk5PLUw9cOaS"),
+    ("uk-garage-bassline/86", "tracks", "0aZafWESOg0baCyD07P8dn"),
+    ("bass-club/85", "tracks", "7GpP2ArkRRyPwebJpJAnqK"),
+    ("funky-house/81", "tracks", "4FHKFYziOZF75AkT3aR7QP"),
+    ("dance-pop/39", "tracks", "1fpXeG7uck6yksntGnVDHU"),
+    ("nu-disco-disco/50", "tracks", "1Ek02NSuK1YAgctMwBnXAF"),
+    ("trap-future-bass/38", "tracks", "2Yx1oC3rW5vvzXJkx0iv7j"),
+    ("indie-dance/37", "tracks", "5cKfdw9o8v4IiiMoeYiV9y"),
+    ("dubstep/18", "tracks", "57JHtVXfXbSk9TARiDJlG7"),
+    ("deep-house/12", "tracks", "79PkdH7r4kR2efwkJmyJ9e"),
+    ("tech-house/11", "tracks", "5N4YeF9NI6wmUkjQDy3flN"),
+    ("trance-main-floor/7", "tracks", "2wfH0TtehyBpTV5M4xkDRd"),
+    ("house/5", "tracks", "0mpX2EakDLmFjifuh1fQKU"),
+    ("electronica/3", "tracks", "2eQrz6ddO66krNHSIjIgT9"),
+    ("drum-bass/1", "tracks", "04njybTBwOpXZnZcQVP8ri"),
+    ("breaks-breakbeat-uk-bass/9", "tracks", "5dRhNyASZVeeAH8lOJnBof"),
+    ("amapiano/98", "tracks", "082HEPZIQ8xRLBnA9p91um"),
+    ("african/102", "tracks", "26x5JcNnpg8Lk21gil4XJD"),
+    ("brazilian-funk/101", "tracks", "2pqTPy2sGp2iUnebPwgII9"),
+    ("caribbean/103", "tracks", "7EiJhtaOK5NcpJWHdS5Y9Y"),
+    ("latin/106", "tracks", "4jwkdBWtci3I4qWLpkRhua"),
+    ("hip-hop/105", "tracks", "1qQO3Lx1GvzjKp03uky1CI"),
+    ("pop/107", "tracks", "0I3KQuNOaXKoptqlie43ky"),
+    ("rb/108", "tracks", "6G8zimRxrgTvHYUdVFJuKS"),
+    ("dj-tools-acapellas/16", "tracks", "5n0prth1KZYh4ZK9iAluzb"),
+    ("ambient-experimental/100", "tracks", "11n1muzR56dbjUoL6YOyQl"),
+    ("techno-peak-time-driving/6", "hype", "57TtSCzi3SawMjutFIqwZz"),
+    ("organic-house/93", "hype", "2weA2ry1p8z4AIf8mLHcha"),
+    ("melodic-house-techno/90", "hype", "6CXmAIRNpKzWNqHiN3UVS0"),
+    ("dance-pop/39", "hype", "68jMHcawArlzOI8zVlpzA9"),
+    ("indie-dance/37", "hype", "68twyEBbkJuMtNnmZPfMWl"),
+    ("progressive-house/15", "hype", "64WP5zhTKtLbybqkAMVtZ8"),
+    ("deep-house/12", "hype", "11MqOXkikqHkou3821HpEE"),
+    ("drum-bass/1", "hype", "1cbupUWVyUrUYdpnRonKFH"),
+    ("electronica/3", "hype", "76Wv1VLrTF1cUpGtLoYCIu"),
+    ("house/5", "hype", "2C6SCcvqqwBkpxhRNpQf5h"),
+    ("trance-main-floor/7", "hype", "08jLK2jyY6PQhfNAv4yKeW"),
+    ("tech-house/11", "hype", "2qMWcuyVNyV3ML96bIAKti"),
+    ("minimal-deep-tech/14", "hype", "5UtEiW5ghPH7R2WVUwT2nL"),
+];
+
+/// A daily chart unchanged this long is treated as no longer kept up.
+const MIRROR_STALE_DAYS: u64 = 7;
+
+fn kind_or_default(chart_kind: &str) -> &str {
+    if chart_kind.is_empty() { "tracks" } else { chart_kind }
+}
+
+/// The Spotify playlist mirroring this chart, if there is one.
+pub fn mirror_playlist(genre_slug: &str, chart_kind: &str) -> Option<&'static str> {
+    let kind = kind_or_default(chart_kind);
+    MIRRORS.iter().find(|(s, k, _)| *s == genre_slug && *k == kind).map(|(_, _, id)| *id)
+}
+
+/// Whether this chart can be shown (it has a mirror).
+pub fn has_chart(genre_slug: &str, chart_kind: &str) -> bool {
+    mirror_playlist(genre_slug, chart_kind).is_some()
+}
+
+/// Whether the genre has a Hype 100 to offer.
+pub fn has_hype(genre_slug: &str) -> bool {
+    has_chart(genre_slug, "hype")
+}
+
+/// The genre shown before one is picked (Overall was, until it lost its source).
+pub const DEFAULT_GENRE: &str = "tech-house/11";
+
+/// The genres the Beatport tab offers: those whose Top 100 can be shown.
+pub fn offered_genres() -> Vec<(&'static str, &'static str)> {
+    genre_list().into_iter().filter(|(_, slug)| has_chart(slug, "tracks")).collect()
+}
+
+/// When a mirror's track list last changed, as this app has seen it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+struct MirrorSeen {
+    /// FNV-1a of the track URIs in order.
+    hash: u64,
+    /// Unix seconds when that list was first seen.
+    changed_at: u64,
+}
+
+fn mirror_seen_path() -> std::path::PathBuf {
+    config::data_dir().join("lightify_bp_mirrors.json")
+}
+
+static MIRROR_SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, MirrorSeen>>> =
+    std::sync::Mutex::new(None);
+
+fn with_mirror_seen<R>(f: impl FnOnce(&mut std::collections::HashMap<String, MirrorSeen>) -> R) -> Option<R> {
+    let mut g = MIRROR_SEEN.lock().ok()?;
+    let map = g.get_or_insert_with(|| {
+        std::fs::read(mirror_seen_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    });
+    Some(f(map))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// FNV-1a over the parts, each followed by a newline: stable across builds (std's
+/// hasher isn't), so a saved hash still means the same list after an update.
+fn fnv1a<'a>(parts: impl Iterator<Item = &'a str>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for &b in part.as_bytes().iter().chain(b"\n") {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// The days a list has gone unchanged, given what was seen before (`None`: never read),
+/// and the record to keep now.
+fn mirror_age(seen: Option<&MirrorSeen>, hash: u64, now: u64) -> (u64, MirrorSeen) {
+    match seen {
+        Some(s) if s.hash == hash => (now.saturating_sub(s.changed_at) / 86_400, s.clone()),
+        _ => (0, MirrorSeen { hash, changed_at: now }),
+    }
+}
+
+/// Records the list just read; says how many days it has gone unchanged.
+fn note_mirror_list(playlist_id: &str, hash: u64, now: u64) -> u64 {
+    let (days, changed) = with_mirror_seen(|m| {
+        let (days, record) = mirror_age(m.get(playlist_id), hash, now);
+        let changed = m.get(playlist_id) != Some(&record);
+        m.insert(playlist_id.to_string(), record);
+        (days, changed)
+    })
+    .unwrap_or((0, false));
+    if changed {
+        if let Some(bytes) = with_mirror_seen(|m| serde_json::to_vec(m).ok()).flatten() {
+            let _ = config::write_atomic(&mirror_seen_path(), &bytes);
+        }
+    }
+    days
+}
+
+/// Days this chart's mirror has gone unchanged, once that is long enough to mention
+/// (`None` while it is kept up, or before it was ever read).
+pub fn chart_stale_days(genre_slug: &str, chart_kind: &str) -> Option<u64> {
+    let id = mirror_playlist(genre_slug, chart_kind)?;
+    let changed_at = with_mirror_seen(|m| m.get(id).map(|s| s.changed_at)).flatten()?;
+    let days = unix_now().saturating_sub(changed_at) / 86_400;
+    (days >= MIRROR_STALE_DAYS).then_some(days)
+}
+
+/// The match cache's key for a chart row (`Session::beatport_match_with` builds the
+/// same); `None` for a name that normalises to nothing (never cached).
+pub fn match_key(name: &str, artists: &str) -> Option<String> {
+    let target_name = normalize_match_text(&clean_bp_name(name));
+    if target_name.is_empty() {
+        return None;
+    }
+    Some(format!("{target_name}|{}", normalize_artist_list(artists).join(",")))
+}
+
+/// Chart rows from a mirror playlist's tracks, in playlist order.
+fn mirror_rows(tracks: &[Track]) -> Vec<BeatportTrack> {
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| BeatportTrack {
+            rank: (i + 1) as u32,
+            name: t.name.clone(),
+            artists: t.artists.clone(),
+            label: String::new(),
+            isrc: String::new(),
+        })
+        .collect()
+}
+
+/// The chart as its mirror playlist has it, and whether that list has gone stale. The
+/// rows' own Spotify tracks are put in the match cache, so playing or queueing a row
+/// finds its track there at once instead of searching Spotify for it.
+async fn fetch_chart_mirror(playlist_id: &str) -> Result<(Vec<BeatportTrack>, bool), String> {
+    let http = crate::shared_http()?;
+    let (tracks, _total) = crate::spotify::get_playlist_tracks_embed(&http, playlist_id, 100, 0).await?;
+    if tracks.is_empty() {
+        return Err("its Spotify playlist is empty".into());
+    }
+    let days = note_mirror_list(playlist_id, fnv1a(tracks.iter().map(|t| t.uri.as_str())), unix_now());
+    let rows = mirror_rows(&tracks);
+    crate::bp_match_cache::put_many(
+        rows.iter()
+            .zip(tracks)
+            .filter_map(|(row, t)| match_key(&row.name, &row.artists).map(|k| (k, t)))
+            .collect(),
+    );
+    Ok((rows, days >= MIRROR_STALE_DAYS))
+}
+
+/// A chart for a genre slug + chart kind (tracks / hype / releases): from its Spotify
+/// mirror playlist; from Beatport itself when there is no mirror, the mirror can't be
+/// read, or it has gone stale (and the stale list when Beatport fails too).
+pub async fn fetch_chart(genre_slug: &str, chart_kind: &str) -> Result<Vec<BeatportTrack>, String> {
+    let debug = std::env::var("LIGHTIFY_DEBUG_BEATPORT").is_ok();
+    let Some(playlist_id) = mirror_playlist(genre_slug, chart_kind) else {
+        return fetch_chart_beatport(genre_slug, chart_kind).await;
+    };
+    match fetch_chart_mirror(playlist_id).await {
+        Ok((rows, false)) => Ok(rows),
+        Ok((rows, true)) => match fetch_chart_beatport(genre_slug, chart_kind).await {
+            Ok(fresh) => Ok(fresh),
+            Err(e) => {
+                if debug {
+                    eprintln!("[beatport debug] stale mirror {playlist_id}; Beatport failed too ({e})");
+                }
+                Ok(rows)
+            }
+        },
+        Err(mirror_err) => {
+            if debug {
+                eprintln!("[beatport debug] mirror {playlist_id} failed ({mirror_err}); trying Beatport");
+            }
+            fetch_chart_beatport(genre_slug, chart_kind)
+                .await
+                .map_err(|_| format!("Couldn't load this chart right now ({mirror_err}). Try again in a moment."))
+        }
+    }
+}
+
+/// Beatport itself: the catalog API, else the chart page as the plain client sees it,
+/// else the chart page through the Edge impersonation with the reused session cookies.
+async fn fetch_chart_beatport(
     genre_slug: &str,
     chart_kind: &str,
 ) -> Result<Vec<BeatportTrack>, String> {
@@ -334,7 +594,7 @@ pub async fn fetch_chart(
     }
     // Every route failed: the API's reason is the one worth showing (the page
     // fallbacks' errors only say the page was challenged), with the last fallback's
-    // message — which still names the OPEN ↗ escape hatch — after it.
+    // message after it.
     fetch_chart_page(genre_slug, chart_kind, beatport_client(), load_cookie_header())
         .await
         .map_err(|page_err| format!("{api_err}. {page_err}"))
@@ -380,9 +640,9 @@ async fn fetch_chart_page(
         }
         if status == wreq::StatusCode::FORBIDDEN && is_challenge {
             return Err(if reused_cookie.is_some() {
-                "Beatport is still blocking chart requests \u{2014} the saved session has likely expired. Open the chart in your browser (OPEN \u{2197}).".into()
+                "Beatport is blocking chart requests right now.".into()
             } else {
-                "Beatport is blocking automated chart requests right now. Open the chart in your browser (OPEN \u{2197}).".into()
+                "Beatport is blocking chart requests right now.".into()
             });
         }
         return Err(format!("Beatport returned HTTP {status}"));
@@ -763,6 +1023,67 @@ pub const MATCH_THRESHOLD: i32 = 160;
 mod tests {
     use super::*;
     use crate::model::Track;
+
+    #[test]
+    fn every_mirror_is_a_known_genre_and_chart_once() {
+        let slugs: Vec<&str> = genre_list().into_iter().map(|(_, s)| s).collect();
+        let mut seen = std::collections::HashSet::new();
+        for (slug, kind, id) in MIRRORS {
+            assert!(slugs.contains(slug), "{slug} is not a Beatport genre");
+            assert!(*kind == "tracks" || *kind == "hype", "{kind}");
+            assert_eq!(id.len(), 22, "{id}");
+            assert!(seen.insert((*slug, *kind)), "{slug} {kind} twice");
+        }
+        assert_eq!(MIRRORS.len(), 54);
+    }
+
+    #[test]
+    fn only_genres_with_a_chart_are_offered() {
+        let offered: Vec<&str> = offered_genres().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(offered.len(), 41);
+        for gone in ["Overall", "Country", "Downtempo", "Indie Tech", "Latin Electronic", "Rock"] {
+            assert!(!offered.contains(&gone), "{gone} offered");
+        }
+        assert!(offered.contains(&"Tech House") && offered.contains(&"House"));
+        assert!(has_chart(DEFAULT_GENRE, "tracks"));
+        // Hype 100 only where a mirror has it; release charts nowhere.
+        assert!(has_hype("tech-house/11") && !has_hype("african/102"));
+        assert_eq!(offered_genres().iter().filter(|(_, s)| has_hype(s)).count(), 13);
+        assert!(!has_chart("house/5", "releases") && !has_chart("", "tracks"));
+        assert_eq!(mirror_playlist("house/5", ""), mirror_playlist("house/5", "tracks"));
+    }
+
+    #[test]
+    fn a_mirror_is_stale_only_after_a_week_without_change() {
+        let day = 86_400;
+        // First read: nothing known, so it counts as just changed.
+        let (days, first) = mirror_age(None, 7, 100 * day);
+        assert_eq!((days, first.changed_at), (0, 100 * day));
+        // The same list later keeps its first-seen time.
+        let (days, same) = mirror_age(Some(&first), 7, 108 * day);
+        assert_eq!((days, same.changed_at), (8, 100 * day));
+        assert!(days >= MIRROR_STALE_DAYS);
+        // A changed list starts over.
+        let (days, moved) = mirror_age(Some(&same), 8, 109 * day);
+        assert_eq!((days, moved.changed_at), (0, 109 * day));
+        // Order matters: a daily chart reshuffles even when the songs stay.
+        assert_ne!(fnv1a(["a", "b"].into_iter()), fnv1a(["b", "a"].into_iter()));
+        assert_ne!(fnv1a(["ab"].into_iter()), fnv1a(["a", "b"].into_iter()));
+    }
+
+    #[test]
+    fn mirror_rows_keep_playlist_order_and_key_like_the_matcher() {
+        let tracks = vec![track("So Fly (feat. Riton)", "RUZE, Kid Enigma, Riton"), track("Feel The Power", "IDEMI")];
+        let rows = mirror_rows(&tracks);
+        assert_eq!((rows[0].rank, rows[1].rank), (1, 2));
+        assert_eq!(rows[1].name, "Feel The Power");
+        assert!(rows.iter().all(|r| r.label.is_empty() && r.isrc.is_empty()));
+        // The key a row is cached under is the one the matcher looks up for it.
+        let target = normalize_match_text(&clean_bp_name(&rows[0].name));
+        let artists = normalize_artist_list(&rows[0].artists).join(",");
+        assert_eq!(match_key(&rows[0].name, &rows[0].artists), Some(format!("{target}|{artists}")));
+        assert_eq!(match_key("", "x"), None);
+    }
 
     fn track(name: &str, artists: &str) -> Track {
         Track {

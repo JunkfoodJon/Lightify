@@ -375,14 +375,26 @@ async fn ping() -> bool {
 }
 
 /// An authenticated client + cookie pair, with the bridge known to be up. Every
-/// call the UI makes comes through here, so this is also what marks the downloader
+/// call the user makes comes through here, so this is also what marks the downloader
 /// as "in use" for the idle shutdown.
 async fn ready() -> Result<(reqwest::Client, String), String> {
     touch();
+    ready_quiet().await
+}
+
+/// `ready` without marking the downloader as in use: for reads the UI repeats on its
+/// own (the Downloads panel's 1.5 s poll). Counted as use, that poll kept the bridge
+/// running for as long as the panel stayed open, idle queue or not.
+async fn ready_quiet() -> Result<(reqwest::Client, String), String> {
     ensure().await?;
     let client = http()?;
     let cookie = session_cookie(&client).await?;
     Ok((client, cookie))
+}
+
+/// Is anything answering on the bridge's port: ours, or another Lightify's?
+async fn bridge_up() -> bool {
+    running() || ping().await
 }
 
 fn url_encode(s: &str) -> String {
@@ -936,6 +948,7 @@ fn status_from_json(value: &serde_json::Value) -> Status {
 pub async fn status() -> Result<Status, String> {
     let (client, cookie) = ready().await?;
     let status = read_status(&client, cookie).await?;
+    *last_status().lock().unwrap() = Some(status.clone());
     // Any status showing no login in flight ends the tracked attempt — it finished
     // (or failed) on its own. Without this the timestamp from a login that
     // *succeeded* lingers, and a later Connect would read as "stuck" and restart a
@@ -944,6 +957,27 @@ pub async fn status() -> Result<Status, String> {
         *login_started_at().lock().unwrap() = None;
     }
     Ok(status)
+}
+
+/// The account state last read from a live bridge this run.
+fn last_status() -> &'static Mutex<Option<Status>> {
+    static V: OnceLock<Mutex<Option<Status>>> = OnceLock::new();
+    V.get_or_init(|| Mutex::new(None))
+}
+
+/// The account state for the Settings panel, without starting the bridge just to
+/// show it (opening Settings used to cold-start it, about 6 s and two processes,
+/// even to change the volume). A bridge that is up is asked; otherwise the state it
+/// last reported this run is given, with no sign-in in flight (none can be, with no
+/// bridge); `None` when it hasn't run yet. Connect, or a download, starts it.
+pub async fn status_if_running() -> Option<Result<Status, String>> {
+    if bridge_up().await {
+        return Some(status().await);
+    }
+    let mut known = last_status().lock().unwrap().clone()?;
+    known.login_in_progress = false;
+    known.message.clear();
+    Some(Ok(known))
 }
 
 /// `GET /api/lightify/status` on a bridge known to be up. Not through `ready()`, so
@@ -1085,12 +1119,14 @@ fn u32_field(o: &serde_json::Map<String, serde_json::Value>, key: &str) -> u32 {
 /// caller that shows them (`last_snapshot()`) with the error keeps them in view and
 /// its row indices right; before, a failed cold start hid them (DC14).
 pub async fn snapshot() -> Result<Vec<Item>, String> {
-    // Nothing to show anywhere (no bridge of ours running, nothing carried, nothing in the
-    // bridge's saved queue, and no other app's bridge answering): an empty list, without
-    // cold-starting the bridge (about 6 s) just to say so (BUGS-PLAN DC15).
-    if !running() && carried().lock().unwrap().is_empty() && !bridge_has_saved_queue() && !ping().await {
-        snapshot_cache().lock().unwrap().clear();
-        return Ok(Vec::new());
+    // No bridge up and nothing saved for one to resume: the carried rows are all there
+    // is to show, and they are local, so no cold start (about 6 s) just to list them
+    // (BUGS-PLAN DC15). A fresh bridge would list nothing more. This is also what keeps
+    // the open panel's poll from starting a bridge again right after an idle stop.
+    if !running() && !bridge_has_saved_queue() && !ping().await {
+        let kept = carried().lock().unwrap().clone();
+        *snapshot_cache().lock().unwrap() = kept.clone();
+        return Ok(kept);
     }
     match live_queue().await {
         Ok(live) => {
@@ -1137,7 +1173,7 @@ fn merge_carried(carried: &mut Vec<Item>, live: &[Item]) -> Vec<Item> {
 }
 
 async fn live_queue() -> Result<Vec<Item>, String> {
-    let (client, cookie) = ready().await?;
+    let (client, cookie) = ready_quiet().await?;
     let value: serde_json::Value = client
         .get(format!("{}/api/download_queue", root_url()))
         .header(reqwest::header::COOKIE, cookie)
@@ -1311,6 +1347,13 @@ async fn post_empty(path: String, what: &str) -> Result<(), String> {
 }
 
 pub async fn clear_finished() -> Result<(), String> {
+    // No bridge up: only carried rows are listed, and they are local.
+    if !bridge_up().await {
+        carried().lock().unwrap().clear();
+        snapshot_cache().lock().unwrap().clear();
+        persist_failed();
+        return Ok(());
+    }
     post_empty("/api/clear_items".to_string(), "clear downloads").await?;
     carried().lock().unwrap().clear();
     persist_failed();

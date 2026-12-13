@@ -155,9 +155,10 @@ fn note_play_request() {
     PLAY_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The full Beatport genre list (name, slug). Static — no network, no auth.
+/// The Beatport genres the tab offers (name, slug): those whose chart can be shown
+/// (`beatport::offered_genres`). Static — no network, no auth.
 pub fn beatport_genres() -> Vec<(String, String)> {
-    beatport::genre_list()
+    beatport::offered_genres()
         .into_iter()
         .map(|(n, s)| (n.to_string(), s.to_string()))
         .collect()
@@ -384,10 +385,117 @@ impl Session {
     /// Search across tracks, playlists, artists and albums.
     pub async fn search(&mut self, q: &str) -> Result<SearchResults, String> {
         self.ensure_fresh().await?;
+        // A pasted link, uri or id opens that item instead of searching its text.
+        let followed;
+        let q = if spotify::is_short_link(q) {
+            followed = self.follow_short_link(q).await.unwrap_or_else(|| q.to_string());
+            followed.as_str()
+        } else {
+            q
+        };
+        if let Some((kind, id)) = spotify::parse_spotify_ref(q) {
+            return self.lookup_ref(kind, &id).await;
+        }
         // One request for all four types (it used to be two: tracks/artists/albums,
         // then playlists).
         let general = spotify::search_general(&self.http, self.access(), q).await?;
         Ok(spotify::parse_search_results(&general))
+    }
+
+    /// Where a `spotify.link` short link leads (the redirect's target).
+    async fn follow_short_link(&self, q: &str) -> Option<String> {
+        let q = q.trim();
+        let url = if q.starts_with("http") { q.to_string() } else { format!("https://{q}") };
+        let resp = self
+            .http
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0 Lightify/2.0")
+            .send()
+            .await
+            .ok()?;
+        let landed = resp.url().to_string();
+        if spotify::parse_spotify_ref(&landed).is_some() {
+            return Some(landed);
+        }
+        // Some short links land on an interstitial page that names the target.
+        let body = resp.text().await.ok()?;
+        let re = regex::Regex::new(r#"https://open\.spotify\.com/[A-Za-z0-9/_-]+"#).ok()?;
+        let found = re
+            .find_iter(&body)
+            .map(|m| m.as_str().to_string())
+            .find(|u| spotify::parse_spotify_ref(u).is_some());
+        found
+    }
+
+    /// The one item a pasted reference names, as search results (it then shows as the
+    /// Top result). A bare id is tried as a playlist, album, track and artist in turn.
+    /// A playlist the Web API won't serve this client id is named from its embed page.
+    async fn lookup_ref(&mut self, kind: spotify::RefKind, id: &str) -> Result<SearchResults, String> {
+        use spotify::RefKind;
+        let order: &[RefKind] = match kind {
+            RefKind::Unknown => &[RefKind::Playlist, RefKind::Album, RefKind::Track, RefKind::Artist],
+            RefKind::Track => &[RefKind::Track],
+            RefKind::Album => &[RefKind::Album],
+            RefKind::Playlist => &[RefKind::Playlist],
+            RefKind::Artist => &[RefKind::Artist],
+        };
+        let mut out = SearchResults::default();
+        let mut last_err: Option<String> = None;
+        for k in order {
+            let path = match k {
+                RefKind::Track => format!("tracks/{id}"),
+                RefKind::Album => format!("albums/{id}"),
+                RefKind::Playlist => format!("playlists/{id}?fields=id,name,uri,images,owner(display_name,id),tracks(total)"),
+                RefKind::Artist => format!("artists/{id}"),
+                RefKind::Unknown => continue,
+            };
+            let got = spotify::sp_get(&self.http, self.access(), &path).await;
+            if let Err(e) = &got {
+                if ratelimit::is_rate_limited(e) {
+                    return Err(e.clone());
+                }
+            }
+            let v = match got {
+                Ok(Some(v)) => Some(v),
+                Ok(None) => None,
+                Err(e) => {
+                    last_err = Some(e);
+                    None
+                }
+            };
+            match (k, v) {
+                (RefKind::Track, Some(v)) => {
+                    if let Some(t) = spotify::parse_track(&v) {
+                        let thumb = spotify::pick_thumb(&v["album"]["images"]);
+                        if !thumb.is_empty() {
+                            out.track_thumbs.insert(t.id.clone(), thumb);
+                        }
+                        out.tracks.push(t);
+                    }
+                }
+                (RefKind::Album, Some(v)) => out.albums.extend(spotify::parse_album(&v)),
+                (RefKind::Artist, Some(v)) => out.artists.extend(spotify::parse_artist(&v)),
+                (RefKind::Playlist, v) => {
+                    match v.as_ref().and_then(spotify::parse_playlist) {
+                        Some(p) => out.playlists.push(p),
+                        None => {
+                            if let Ok(p) = spotify::get_playlist_embed_info(&self.http, id).await {
+                                out.playlists.push(p);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !(out.tracks.is_empty() && out.albums.is_empty() && out.artists.is_empty() && out.playlists.is_empty()) {
+                return Ok(out);
+            }
+        }
+        match last_err {
+            // Nothing matched: an empty result reads as "No results", which is true.
+            Some(e) if kind != RefKind::Unknown && !e.contains(" 404 ") && !e.contains(" 400 ") => Err(e),
+            _ => Ok(out),
+        }
     }
 
     /// One more page of a single search type (`track`/`artist`/`album`/`playlist`)
@@ -576,6 +684,13 @@ impl Session {
         spotify::check_saved(&self.http, self.access(), track_id).await
     }
 
+    /// Which of `uris` are in Liked Songs, in order (Local's hearts): one request per
+    /// [`spotify::CONTAINS_CHUNK`] songs.
+    pub async fn are_tracks_saved(&mut self, uris: &[String]) -> Result<Vec<bool>, String> {
+        self.ensure_fresh().await?;
+        spotify::check_saved_many(&self.http, self.access(), uris).await
+    }
+
     /// Save / un-save a track in Liked Songs (`PUT`/`DELETE me/tracks`).
     pub async fn set_track_saved(&mut self, track_id: &str, saved: bool) -> Result<(), String> {
         self.ensure_fresh().await?;
@@ -667,6 +782,18 @@ impl Session {
         }
         self.ensure_fresh().await?;
         spotify::create_playlist(&self.http, self.access(), name, uris).await
+    }
+
+    /// Add tracks to one of the user's (or a collaborative) playlist.
+    pub async fn add_to_playlist(&mut self, playlist_id: &str, uris: &[String]) -> Result<usize, String> {
+        self.ensure_fresh().await?;
+        spotify::add_to_playlist(&self.http, self.access(), playlist_id, uris).await
+    }
+
+    /// Remove tracks (every copy of each) from one of the user's playlists.
+    pub async fn remove_from_playlist(&mut self, playlist_id: &str, uris: &[String]) -> Result<(), String> {
+        self.ensure_fresh().await?;
+        spotify::remove_from_playlist(&self.http, self.access(), playlist_id, uris).await
     }
 
     /// Available Spotify Connect devices.
@@ -959,6 +1086,18 @@ pub enum MatchHow {
 /// search Spotify once or twice for EVERY row again — 100–200 Web-API calls for a Top
 /// 100 the user had already played. A match rarely changes, so a hit is kept for 90
 /// days; a miss only for 7 (the track may reach Spotify later).
+/// The Spotify uri a Beatport chart row is known to match, from the match cache
+/// (mirror charts fill it as they load). `None` when unknown or known not to match.
+pub fn beatport_cached_uri(name: &str, artists: &str) -> Option<String> {
+    beatport_cached_track(name, artists).map(|t| t.uri).filter(|u| !u.is_empty())
+}
+
+/// The Spotify track a Beatport chart row is known to match (see `beatport_cached_uri`).
+pub fn beatport_cached_track(name: &str, artists: &str) -> Option<Track> {
+    let key = beatport::match_key(name, artists)?;
+    bp_match_cache::get(&key).flatten()
+}
+
 mod bp_match_cache {
     use crate::model::Track;
     use serde::{Deserialize, Serialize};
@@ -1045,9 +1184,23 @@ mod bp_match_cache {
     }
 
     pub fn put(key: &str, track: &Option<Track>) {
+        put_entries(vec![(key.to_string(), track.clone())]);
+    }
+
+    /// Known answers for a whole chart at once (a mirror playlist's rows are Spotify
+    /// tracks already), saved to disk once rather than once per row.
+    pub fn put_many(hits: Vec<(String, Track)>) {
+        if !hits.is_empty() {
+            put_entries(hits.into_iter().map(|(k, t)| (k, Some(t))).collect());
+        }
+    }
+
+    fn put_entries(entries: Vec<(String, Option<Track>)>) {
         let now = now();
         with(|m| {
-            m.insert(key.to_string(), Entry { track: track.clone(), at: now });
+            for (key, track) in entries {
+                m.insert(key, Entry { track, at: now });
+            }
             if m.len() > MAX_ENTRIES {
                 m.retain(|_, e| fresh(e, now));
                 while m.len() > MAX_ENTRIES {

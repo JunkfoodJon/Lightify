@@ -68,6 +68,15 @@ impl<'ct> ConnectState {
         self.next_tracks().iter().any(|t| t.uri == uri)
     }
 
+    /// Lightify patch: is `uri` later in the playing list than the current track, even
+    /// past the up-next window (`next_tracks` holds at most 80)? Context order is play
+    /// order, shuffled or not, so "later" is a higher index than the current one.
+    pub fn has_later_in_context(&self, uri: &str) -> bool {
+        let Ok(ctx) = self.get_context(self.active_context) else { return false };
+        let current = ctx.index.track as usize;
+        ctx.tracks.iter().skip(current + 1).any(|t| t.uri == uri)
+    }
+
     pub(super) fn next_tracks(&self) -> &Vec<ProvidedTrack> {
         &self.player().next_tracks
     }

@@ -80,6 +80,12 @@ pub enum Event {
     /// shell can tell an answer to the station the user still wants from one to a
     /// station they have since abandoned. See `STATION_EPOCH` in `main.rs`.
     StationTracks { uris: Vec<String>, seq: u64 },
+    /// The artist page's extras (`artistinfo`); `seq` as sent.
+    ArtistInfo { seq: u64, artist_id: String, info: crate::audio_engine::ArtistInfo },
+    /// A song's album details (`trackinfo`); `seq` as sent.
+    TrackInfo { seq: u64, uri: String, info: crate::audio_engine::TrackDetails },
+    /// Details of the uris a `trackmeta` asked about, in order; `seq` as sent.
+    TrackMeta { seq: u64, tracks: Vec<lightify_core::Track> },
     /// Audio is now coming out of this device. Fires on start and on every live
     /// switch (OS default changed, device unplugged, user picked another) — none of
     /// which restart the engine any more; see `audio_output`.

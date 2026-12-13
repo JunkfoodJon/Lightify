@@ -33,10 +33,24 @@ Add-Type -Namespace LightifyMeasure -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
 '@
 
+# Every process that belongs to the app. Lightify's downloader bridge
+# (lightify-onthespot: a bootloader + its server) is Lightify's too, so it counts.
+function Get-AppProcs([string]$name) {
+    $names = @($name)
+    if ($name -eq 'Lightify') { $names += 'lightify-onthespot' }
+    @(Get-Process -Name $names -ErrorAction SilentlyContinue)
+}
+
 function Get-Sample([string]$name) {
-    $ps = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+    $ps = @(Get-AppProcs $name)
+    # Task Manager's "Memory" column is the private working set, not WorkingSet64 or
+    # private bytes; read the same counter so the figure matches what users see.
+    $ids = @($ps | ForEach-Object { $_.Id })
+    $pws = (@(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction SilentlyContinue |
+        Where-Object { $ids -contains [int]$_.IDProcess }) | Measure-Object WorkingSetPrivate -Sum).Sum
     [pscustomobject]@{
         Procs   = $ps.Count
+        PwsMB   = [math]::Round($pws / 1MB, 1)
         CpuMs   = (($ps | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds }) | Measure-Object -Sum).Sum
         WsMB    = [math]::Round((($ps | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
         PrivMB  = [math]::Round((($ps | Measure-Object PrivateMemorySize64 -Sum).Sum) / 1MB, 1)
@@ -45,7 +59,7 @@ function Get-Sample([string]$name) {
 }
 
 function Measure-App([string]$path, [string]$procName) {
-    if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
+    if (Get-AppProcs $procName) {
         throw "$procName is already running - close it first (two instances skew the numbers)."
     }
     $results = @()
@@ -61,7 +75,7 @@ function Measure-App([string]$path, [string]$procName) {
         Start-Sleep -Seconds $SampleSec
         $b = Get-Sample $procName
         $row = [ordered]@{
-            Run = $i; StartMs = $startMs; Procs = $b.Procs; WsMB = $b.WsMB; PrivMB = $b.PrivMB
+            Run = $i; StartMs = $startMs; Procs = $b.Procs; PwsMB = $b.PwsMB; WsMB = $b.WsMB; PrivMB = $b.PrivMB
             Threads = $b.Threads; IdleCpuMs = [math]::Round($b.CpuMs - $a.CpuMs)
         }
         if ($Minimize) {
@@ -84,11 +98,11 @@ function Measure-App([string]$path, [string]$procName) {
         # Wait for *every* process of the app to be gone (Spotify has helpers), so the
         # next run can't start beside a still-exiting one — Lightify is single-instance
         # and would hand the launch to the old process.
-        while ((Get-Process -Name $procName -ErrorAction SilentlyContinue) -and $sw3.Elapsed.TotalSeconds -lt 60) {
+        while ((Get-AppProcs $procName) -and $sw3.Elapsed.TotalSeconds -lt 60) {
             Start-Sleep -Milliseconds 50
         }
         $row.ExitMs = [math]::Round($sw3.Elapsed.TotalMilliseconds)
-        if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
+        if (Get-AppProcs $procName) {
             throw "run ${i}: $procName still running 60 s after CloseMainWindow"
         }
         if ($b.Procs -eq 0) { $row.Note = 'exited during run' }

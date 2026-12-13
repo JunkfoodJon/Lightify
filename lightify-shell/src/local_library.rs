@@ -35,6 +35,11 @@ pub struct LocalTrack {
     pub duration_ms: u64,
     /// When this file first entered the library (unix seconds) — "Recently added".
     pub added_at: u64,
+    /// The Spotify song the file came from (`spotify:track:<id>`), from the
+    /// open.spotify.com link Lightify's downloaders write (WOAS / WEBSITE); empty when it
+    /// names none. Its heart in Local is that song's Like.
+    #[serde(default)]
+    pub spotify: String,
 }
 
 /// What the library is made of.
@@ -81,6 +86,11 @@ pub struct AddResult {
 const FOLDERS_FILE: &str = "lightify_shell_local_folders.json";
 const INDEX_FILE: &str = "lightify_shell_local_index.json";
 const PLAYLISTS_FILE: &str = "lightify_shell_local_playlists.json";
+/// Hearts on files that name no Spotify song, by path (`path_key`).
+const LIKES_FILE: &str = "lightify_shell_local_likes.json";
+/// The index's format: 2 added each file's Spotify link (`LocalTrack::spotify`), so an
+/// older index is read again once.
+const INDEX_VERSION: u32 = 2;
 
 /// What a missing artist / album tag is stored as. The index cache holds these in
 /// English (caches written before translation hold them too); `shown` says them in the
@@ -518,6 +528,26 @@ struct Tags {
     track_no: Option<u32>,
     disc_no: Option<u32>,
     duration_ms: u64,
+    spotify: Option<String>,
+}
+
+/// The Spotify song a tag names: the `open.spotify.com/track/<id>` link Lightify's
+/// downloaders write (OnTheSpot's WOAS in MP3s, `website` in Vorbis comments; the phone's
+/// WEBSITE), or a `spotify:track:<id>` URI. `None` for anything else.
+pub fn spotify_link(text: &str) -> Option<String> {
+    let rest = if let Some(at) = text.find("open.spotify.com/") {
+        let rest = &text[at + "open.spotify.com/".len()..];
+        // Localised links: open.spotify.com/intl-de/track/<id>.
+        let rest = match rest.split_once('/') {
+            Some((lang, r)) if lang.starts_with("intl-") => r,
+            _ => rest,
+        };
+        rest.strip_prefix("track/")?
+    } else {
+        &text[text.find("spotify:track:")? + "spotify:track:".len()..]
+    };
+    let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    (id.len() == 22).then(|| format!("spotify:track:{id}"))
 }
 
 /// `Err` when the file can't be opened (missing, or locked by whatever is writing
@@ -555,6 +585,10 @@ fn leading_number(s: &str) -> Option<u32> {
 fn apply_tags(out: &mut Tags, rev: &symphonia::core::meta::MetadataRevision) {
     use symphonia::core::meta::StandardTagKey as K;
     for tag in rev.tags() {
+        // The link may sit under any key (WOAS, website, a comment): looked for in all.
+        if out.spotify.is_none() {
+            out.spotify = spotify_link(&tag.value.to_string());
+        }
         let Some(key) = tag.std_key else { continue };
         let Some(val) = clean(&tag.value) else { continue };
         let slot = match key {
@@ -631,7 +665,31 @@ fn track_from(path: &Path, tags: Tags, added_at: u64) -> LocalTrack {
         disc_no: tags.disc_no,
         duration_ms: tags.duration_ms,
         added_at,
+        spotify: tags.spotify.unwrap_or_default(),
     }
+}
+
+/// Files with a heart of their own (they name no Spotify song), by `path_key`.
+pub fn own_likes() -> HashSet<String> {
+    read_json::<Vec<String>>(LIKES_FILE).unwrap_or_default().into_iter().collect()
+}
+
+/// Hearts (or un-hearts) a file that names no Spotify song. False when it couldn't be saved.
+pub fn set_own_like(path: &Path, liked: bool) -> bool {
+    // A file that is there but can't be read now is not written over.
+    let Ok(saved) = read_state::<Vec<String>>(LIKES_FILE) else { return false };
+    let mut keys = saved.unwrap_or_default();
+    let key = path_key(path);
+    keys.retain(|k| *k != key);
+    if liked {
+        keys.push(key);
+    }
+    write_json(LIKES_FILE, &keys, false)
+}
+
+/// [`own_likes`]' key for a file.
+pub fn like_key(path: &Path) -> String {
+    path_key(path)
 }
 
 // ── Scan cache ──────────────────────────────────────────────────────────────
@@ -767,6 +825,8 @@ fn scan_counted(progress: &dyn Fn(usize)) -> (Vec<LocalTrack>, usize) {
     // An index that can't be read now is not written over (it holds `added_at`).
     let index = read_state::<IndexFile>(INDEX_FILE);
     let index_ok = index.is_ok();
+    // An index from before a format change: every file is read again, once.
+    let stale = index.as_ref().ok().and_then(|i| i.as_ref()).is_some_and(|i| i.version < INDEX_VERSION);
     let mut old: HashMap<String, CacheEntry> = index
         .ok()
         .flatten()
@@ -797,7 +857,7 @@ fn scan_counted(progress: &dyn Fn(usize)) -> (Vec<LocalTrack>, usize) {
         let mtime = mtime_nanos(meta);
         let cloud_only = is_cloud_only(meta);
         if let Some(e) = old.remove(&key) {
-            let unchanged = e.size == size && e.mtime == mtime && !(e.partial && !cloud_only);
+            let unchanged = e.size == size && e.mtime == mtime && !(e.partial && !cloud_only) && !stale;
             if unchanged {
                 kept.push(e);
                 tick();
@@ -849,7 +909,7 @@ fn scan_counted(progress: &dyn Fn(usize)) -> (Vec<LocalTrack>, usize) {
     sort_tracks(&mut tracks);
     if index_ok {
         kept.retain(|e| savable(&e.track.path));
-        write_json(INDEX_FILE, &IndexFile { version: 1, entries: kept }, false);
+        write_json(INDEX_FILE, &IndexFile { version: INDEX_VERSION, entries: kept }, false);
     }
     (tracks, opened)
 }
@@ -1102,6 +1162,28 @@ pub fn delete_playlist(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_files_spotify_link_names_its_song() {
+        let want = Some("spotify:track:5Bxxp1dWac7F4sOI3jK0OG".to_string());
+        // OnTheSpot's WOAS in a real download (Music\LightifyDownloads, 2026-12-13).
+        assert_eq!(spotify_link("https://open.spotify.com/track/5Bxxp1dWac7F4sOI3jK0OG"), want);
+        assert_eq!(spotify_link("https://open.spotify.com/intl-de/track/5Bxxp1dWac7F4sOI3jK0OG?si=x"), want);
+        assert_eq!(spotify_link("spotify:track:5Bxxp1dWac7F4sOI3jK0OG"), want);
+        assert_eq!(spotify_link("https://open.spotify.com/album/5Bxxp1dWac7F4sOI3jK0OG"), None);
+        assert_eq!(spotify_link("Some label"), None);
+    }
+
+    #[test]
+    fn an_own_heart_is_kept_by_path() {
+        let _env = Env::new("likes");
+        let p = PathBuf::from("C:/m/a.mp3");
+        assert!(own_likes().is_empty());
+        assert!(set_own_like(&p, true));
+        assert!(own_likes().contains(&like_key(&p)));
+        assert!(set_own_like(&p, false));
+        assert!(own_likes().is_empty());
+    }
 
     /// A fresh temp dir that is also this thread's state dir; removed on drop.
     struct Env {

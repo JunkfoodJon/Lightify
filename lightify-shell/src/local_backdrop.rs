@@ -412,21 +412,73 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// The blobs.
+const BLOBS: usize = 7;
+/// Speed (field units a second) at which a blob is stretched by `STRETCH_SPEED` more.
+const SPEED_REF: f32 = 0.12;
+/// Turn rate (radians a second) at which it is stretched by `STRETCH_TURN` more.
+const TURN_REF: f32 = 0.5;
+const STRETCH_SPEED: f32 = 0.85;
+const STRETCH_TURN: f32 = 0.45;
+const STRETCH_MAX: f32 = 2.2;
+/// How far ahead (seconds) the heading looks: a turning blob leans into its turn.
+const LEAD: f32 = 1.6;
+
+/// One blob at one moment: where it is, its size, and its anamorphic stretch — long
+/// along where it is heading, thin across it, by how fast it moves and how fast that
+/// heading turns. Worked out once a frame from the closed-form path (its derivatives
+/// are exact), so the per-cell cost is a few multiplies.
+#[derive(Clone, Copy)]
+struct Blob {
+    x: f32,
+    y: f32,
+    r2: f32,
+    /// Unit heading.
+    ux: f32,
+    uy: f32,
+    /// 1 / stretch² along the heading, stretch (area kept) across it, squared.
+    along: f32,
+    across: f32,
+}
+
+fn blobs(aspect: f32, t: f32) -> [Blob; BLOBS] {
+    std::array::from_fn(|i| {
+        let k = i as f32;
+        // Mostly vertical travel, like a lava lamp; each blob on its own slow beat.
+        let (wx, px) = (0.07 + 0.013 * k, k * 2.1);
+        let (wy, py) = (0.11 + 0.017 * k, k * 1.3);
+        let (ax_, ay_) = (aspect * 0.44, 0.62);
+        let (sx, cx) = (t * wx + px).sin_cos();
+        let (sy, cy) = (t * wy + py).sin_cos();
+        let x = aspect * 0.5 + ax_ * sx;
+        let y = 0.5 + ay_ * sy;
+        // Velocity and acceleration of that path.
+        let (vx, vy) = (ax_ * wx * cx, ay_ * wy * cy);
+        let (accx, accy) = (-ax_ * wx * wx * sx, -ay_ * wy * wy * sy);
+        let speed2 = vx * vx + vy * vy;
+        let speed = speed2.sqrt();
+        // How fast the heading turns: |v × a| / |v|².
+        let turn = (vx * accy - vy * accx).abs() / (speed2 + 1e-4);
+        let s = (1.0 + STRETCH_SPEED * (speed / SPEED_REF).min(1.5) + STRETCH_TURN * (turn / TURN_REF).min(1.5)).min(STRETCH_MAX);
+        // Heading: where it will be going a moment from now.
+        let (hx, hy) = (vx + accx * LEAD, vy + accy * LEAD);
+        let hl = (hx * hx + hy * hy).sqrt().max(1e-6);
+        let r = 0.11 + 0.035 * (t * 0.23 + k * 0.9).sin() + 0.02 * (k * 1.7).sin();
+        Blob { x, y, r2: r * r, ux: hx / hl, uy: hy / hl, along: 1.0 / (s * s), across: s }
+    })
+}
+
 /// The lava field at (x, y) — y in 0..1 down the panel, x in the same units across
-/// it — at time t. Above ~1 is inside a blob.
-fn field(x: f32, y: f32, aspect: f32, t: f32) -> f32 {
+/// it — at time t, for this frame's `blobs`. Above ~1 is inside a blob.
+fn field(x: f32, y: f32, t: f32, blobs: &[Blob; BLOBS]) -> f32 {
     // A slow warp so blob edges wobble and pinch instead of staying round.
     let wx = x + 0.035 * (y * 7.0 + t * 0.55).sin() + 0.02 * (y * 13.0 - t * 0.8).sin();
     let wy = y + 0.035 * (x * 6.0 + t * 0.45).sin();
     let mut f = 0.0;
-    for i in 0..7 {
-        let k = i as f32;
-        // Mostly vertical travel, like a lava lamp; each blob on its own slow beat.
-        let bx = aspect * (0.5 + 0.44 * (t * (0.07 + 0.013 * k) + k * 2.1).sin());
-        let by = 0.5 + 0.62 * (t * (0.11 + 0.017 * k) + k * 1.3).sin();
-        let r = 0.11 + 0.035 * (t * 0.23 + k * 0.9).sin() + 0.02 * (k * 1.7).sin();
-        let (dx, dy) = (wx - bx, wy - by);
-        f += r * r / (dx * dx + dy * dy + 1e-4);
+    for b in blobs {
+        let (dx, dy) = (wx - b.x, wy - b.y);
+        let (a, c) = (dx * b.ux + dy * b.uy, dy * b.ux - dx * b.uy);
+        f += b.r2 / (a * a * b.along + c * c * b.across + 1e-4);
     }
     f
 }
@@ -476,13 +528,14 @@ fn render(
     }
     let (cols, rows) = (w / a.cw + 1, h / a.ch + 1);
     let aspect = w as f32 / h as f32;
+    let bl = blobs(aspect, t);
     // Soft edges: the wall fades out over the last ~40 px top and bottom, ~24 px sides.
     let (edge_y, edge_x) = (a.ch as f32 * 2.5, a.cw as f32 * 3.5);
     for r in 0..rows {
         let y = (r * a.ch + a.ch / 2) as f32 / h as f32;
         for c in 0..cols {
             let x = (c * a.cw + a.cw / 2) as f32 / h as f32;
-            let f = field(x, y, aspect, t);
+            let f = field(x, y, t, &bl);
             let mut v = smoothstep(0.55, 1.6, f);
             if calm_centre {
                 let off = (c as f32 * a.cw as f32 / w as f32 - 0.5).abs();
@@ -564,6 +617,30 @@ mod tests {
         assert_eq!(line(0), a);
         let rolled = (0..200).filter(|&c| wall_char(42, c, 0, 1) != a[c as usize]).count();
         assert!(rolled > 150, "only {rolled} changed on a re-roll");
+    }
+
+    #[test]
+    fn blobs_stretch_along_their_heading() {
+        for t in [0.0f32, 3.0, 17.5, 60.0] {
+            for b in blobs(1.5, t) {
+                let s = b.across;
+                assert!((1.0..=STRETCH_MAX).contains(&s), "stretch {s}");
+                assert!((b.ux * b.ux + b.uy * b.uy - 1.0).abs() < 1e-3, "heading is a unit vector");
+                // Area kept: 1/sqrt(along) * 1/sqrt(across) == 1/sqrt(s) * ... — along is
+                // 1/s², across s: the half-axes are s and 1/sqrt(s).
+                assert!((b.along * s * s - 1.0).abs() < 1e-4);
+                // Long along the heading: a point one radius ahead is deeper in the blob
+                // than one a radius to the side.
+                let r = b.r2.sqrt();
+                let one = |dx: f32, dy: f32| {
+                    let (a, c) = (dx * b.ux + dy * b.uy, dy * b.ux - dx * b.uy);
+                    b.r2 / (a * a * b.along + c * c * b.across + 1e-4)
+                };
+                if s > 1.05 {
+                    assert!(one(b.ux * r, b.uy * r) > one(-b.uy * r, b.ux * r));
+                }
+            }
+        }
     }
 
     #[test]

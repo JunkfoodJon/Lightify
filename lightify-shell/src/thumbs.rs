@@ -392,12 +392,124 @@ fn deliver_url(weak: &slint::Weak<MainWindow>, url: String, size: u32, px: Pixel
     });
 }
 
+/// UI thread: a loaded image by URL at the row size, if there is one.
+pub fn url_image(url: &str) -> Image {
+    if url.is_empty() {
+        return Image::default();
+    }
+    BY_URL.with(|m| m.borrow().get(&(url.to_string(), SIZE)).cloned().unwrap_or_default())
+}
+
+/// Load the open artist page's portraits ("Fans also like" and the header), then set
+/// each on whatever still shows that URL.
+pub fn request_artist_images(weak: &slint::Weak<MainWindow>, urls: Vec<String>) {
+    let todo: Vec<String> = {
+        let Ok(mut guard) = REQUESTED_URLS.lock() else { return };
+        let seen = guard.get_or_insert_with(HashSet::new);
+        urls.into_iter().filter(|u| seen.insert((u.clone(), SIZE))).collect()
+    };
+    if todo.is_empty() {
+        return;
+    }
+    let weak = weak.clone();
+    let _ = std::thread::Builder::new().name("thumbs-artist".into()).spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .unwrap_or_default();
+            let mut set = tokio::task::JoinSet::new();
+            let mut queue = todo.into_iter();
+            loop {
+                while set.len() < PARALLEL {
+                    let Some(url) = queue.next() else { break };
+                    let client = client.clone();
+                    set.spawn(async move {
+                        let px = fetch_sized(&client, &url, SIZE).await;
+                        (url, px)
+                    });
+                }
+                let Some(done) = set.join_next().await else { break };
+                match done {
+                    Ok((url, Some(px))) => deliver_artist(&weak, url, px),
+                    Ok((url, None)) => {
+                        if let Ok(mut g) = REQUESTED_URLS.lock() {
+                            if let Some(seen) = g.as_mut() {
+                                seen.remove(&(url, SIZE));
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+    });
+}
+
+fn deliver_artist(weak: &slint::Weak<MainWindow>, url: String, px: Pixels) {
+    let _ = weak.upgrade_in_event_loop(move |app| {
+        let img = Image::from_rgba8(px);
+        BY_URL.with(|m| {
+            m.borrow_mut().insert((url.clone(), SIZE), img.clone());
+        });
+        let chips = app.get_artist_related();
+        for i in 0..chips.row_count() {
+            if let Some(mut c) = chips.row_data(i) {
+                if c.url.as_str() == url {
+                    c.art = img.clone();
+                    chips.set_row_data(i, c);
+                }
+            }
+        }
+        let chips = app.get_info_related();
+        for i in 0..chips.row_count() {
+            if let Some(mut c) = chips.row_data(i) {
+                if c.url.as_str() == url {
+                    c.art = img.clone();
+                    chips.set_row_data(i, c);
+                }
+            }
+        }
+        if app.get_info_art_url().as_str() == url {
+            app.set_info_art(img.clone());
+        }
+        if app.get_artist_portrait_url().as_str() == url {
+            app.set_artist_portrait(img);
+        }
+    });
+}
+
 /// UI thread: the cover for one search row, if loaded.
 pub fn search_art(row: &SearchRow) -> Image {
     if row.art.is_empty() {
         return Image::default();
     }
     BY_URL.with(|m| m.borrow().get(&(row.art.to_string(), search_size(&row.kind))).cloned().unwrap_or_default())
+}
+
+/// Headless renders: fetch these images at the row size now, then put them in the
+/// UI-thread cache (`seed_urls_from_disk`).
+pub async fn prefetch_urls(urls: &[String]) {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_default();
+    for u in urls.iter().filter(|u| !u.is_empty()) {
+        let _ = fetch_sized(&client, u, SIZE).await;
+    }
+}
+
+/// Headless renders: images fetched by `prefetch_urls`, from the disk cache.
+pub fn seed_urls_from_disk(urls: &[String]) {
+    BY_URL.with(|m| {
+        let mut m = m.borrow_mut();
+        for u in urls.iter().filter(|u| !u.is_empty()) {
+            if let Some(px) = load_cached_sized(u, SIZE) {
+                m.insert((u.clone(), SIZE), Image::from_rgba8(px));
+            }
+        }
+    });
 }
 
 /// Headless renders: fetch these rows' covers now and seed the UI-thread cache.

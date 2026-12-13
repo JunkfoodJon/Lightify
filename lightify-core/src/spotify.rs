@@ -70,6 +70,129 @@ pub fn parse_track(v: &Value) -> Option<Track> {
     })
 }
 
+/// What a pasted Spotify reference points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKind {
+    Track,
+    Album,
+    Playlist,
+    Artist,
+    /// A bare id: the kind has to be found by asking.
+    Unknown,
+}
+
+/// A Spotify id: 22 characters of base62.
+pub fn is_spotify_id(s: &str) -> bool {
+    s.len() == 22 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Recognise what a user pasted into the search box as a Spotify reference rather
+/// than words: an `open.spotify.com` link (with or without `intl-xx/`, `embed/`,
+/// `user/<name>/`, `?si=` and the rest), a `spotify:` uri (including the old
+/// `spotify:user:<name>:playlist:<id>`), or a bare 22-character id. `None` for
+/// anything else, which is searched for as text. Short `spotify.link` links have to
+/// be followed first (`Session::search` does).
+pub fn parse_spotify_ref(q: &str) -> Option<(RefKind, String)> {
+    let q = q.trim().trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
+    if q.is_empty() || q.contains(char::is_whitespace) {
+        return None;
+    }
+    let kind_of = |k: &str| match k {
+        "track" => Some(RefKind::Track),
+        "album" => Some(RefKind::Album),
+        "playlist" => Some(RefKind::Playlist),
+        "artist" => Some(RefKind::Artist),
+        _ => None,
+    };
+    if is_spotify_id(q) {
+        return Some((RefKind::Unknown, q.to_string()));
+    }
+    if let Some(rest) = q.strip_prefix("spotify:") {
+        let parts: Vec<&str> = rest.split(':').collect();
+        // The last kind/id pair: `user:<name>:playlist:<id>` ends in the playlist.
+        for w in parts.windows(2).rev() {
+            if let Some(k) = kind_of(w[0]) {
+                if is_spotify_id(w[1]) {
+                    return Some((k, w[1].to_string()));
+                }
+            }
+        }
+        return None;
+    }
+    let lower = q.to_ascii_lowercase();
+    let path = ["https://", "http://", ""]
+        .iter()
+        .find_map(|scheme| {
+            ["open.spotify.com/", "play.spotify.com/", "www.open.spotify.com/"]
+                .iter()
+                .find_map(|host| lower.strip_prefix(scheme)?.strip_prefix(host).map(|_| scheme.len() + host.len()))
+        })
+        .map(|at| &q[at..])?;
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for w in segs.windows(2).rev() {
+        if let Some(k) = kind_of(&w[0].to_ascii_lowercase()) {
+            if is_spotify_id(w[1]) {
+                return Some((k, w[1].to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// A `spotify.link` / `spoti.fi` short link, which only says where it goes once followed.
+pub fn is_short_link(q: &str) -> bool {
+    let l = q.trim().to_ascii_lowercase();
+    let l = l.trim_start_matches("https://").trim_start_matches("http://");
+    (l.starts_with("spotify.link/") || l.starts_with("spoti.fi/")) && !l.contains(char::is_whitespace)
+}
+
+/// A playlist's name, owner, track count and cover from its public embed page — for
+/// playlists the Web API won't serve this client id (editorial ones, since 2024-11).
+pub async fn get_playlist_embed_info(http: &reqwest::Client, playlist_id: &str) -> Result<Playlist, String> {
+    let url = format!("https://open.spotify.com/embed/playlist/{playlist_id}");
+    let html = http
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0 Lightify/2.0")
+        .send()
+        .await
+        .map_err(|e| format!("Spotify embed playlist: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Spotify embed playlist status: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("Spotify embed playlist html: {e}"))?;
+    let re = regex::Regex::new(r#"(?s)<script id="__NEXT_DATA__"[^>]*>(.*?)</script>"#)
+        .map_err(|e| format!("embed regex: {e}"))?;
+    let raw = re
+        .captures(&html)
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .ok_or_else(|| "Spotify embed playlist missing bootstrap data".to_string())?;
+    let payload: Value = serde_json::from_str(&raw).map_err(|e| format!("Spotify embed playlist bootstrap json: {e}"))?;
+    let e = &payload["props"]["pageProps"]["state"]["data"]["entity"];
+    let name = e["name"].as_str().or_else(|| e["title"].as_str()).unwrap_or("").to_string();
+    if name.is_empty() {
+        return Err("Spotify embed playlist has no name".to_string());
+    }
+    let owner = e["subtitle"].as_str().unwrap_or("").to_string();
+    let tracks = e["trackList"].as_array().map(|a| a.len() as u32).unwrap_or(0);
+    let image = e["coverArt"]["sources"]
+        .as_array()
+        .and_then(|a| a.iter().filter_map(|i| i["url"].as_str()).next())
+        .unwrap_or("")
+        .to_string();
+    Ok(Playlist {
+        id: playlist_id.to_string(),
+        name,
+        tracks,
+        owner,
+        uri: format!("spotify:playlist:{playlist_id}"),
+        image,
+        owner_id: String::new(),
+        collaborative: false,
+    })
+}
+
 pub fn parse_playlist(v: &Value) -> Option<Playlist> {
     let id = v["id"].as_str()?.to_string();
     if id.is_empty() {
@@ -89,7 +212,9 @@ pub fn parse_playlist(v: &Value) -> Option<Playlist> {
         .to_string();
     let uri = v["uri"].as_str().unwrap_or("").to_string();
     let image = pick_thumb(&v["images"]);
-    Some(Playlist { id, name, tracks, owner, uri, image })
+    let owner_id = v["owner"]["id"].as_str().unwrap_or("").to_string();
+    let collaborative = v["collaborative"].as_bool().unwrap_or(false);
+    Some(Playlist { id, name, tracks, owner, uri, image, owner_id, collaborative })
 }
 
 /// From a Spotify `images` array, the smallest image that is still at least 60px
@@ -464,6 +589,15 @@ pub async fn sp_delete(http: &reqwest::Client, token: &str, path: &str) -> Resul
     Ok(())
 }
 
+/// DELETE with a JSON body (removing playlist items).
+pub async fn sp_delete_body(http: &reqwest::Client, token: &str, path: &str, body: Value) -> Result<(), String> {
+    let resp = send_api("DELETE", path, http.delete(url_for(path)).bearer_auth(token).json(&body)).await?;
+    if !resp.status().is_success() {
+        return Err(api_error("DELETE", path, resp).await);
+    }
+    Ok(())
+}
+
 /// All of the user's playlists (follows pagination).
 pub async fn get_playlists(http: &reqwest::Client, token: &str) -> Result<Vec<Playlist>, String> {
     let mut out = Vec::new();
@@ -512,6 +646,15 @@ mod page_cache {
     fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
         let mut g = STATE.lock().ok()?;
         Some(f(g.get_or_insert_with(|| State { snapshots: HashMap::new(), pages: Vec::new() })))
+    }
+
+    /// The playlist changed here: its cached pages are stale (the next library read
+    /// brings its new snapshot).
+    pub fn forget(id: &str) {
+        with(|s| {
+            s.pages.retain(|((pid, _, _), _, _)| pid != id);
+            s.snapshots.remove(id);
+        });
     }
 
     pub fn note_snapshot(id: &str, snap: &str) {
@@ -1335,7 +1478,43 @@ pub async fn create_playlist(
             .to_string(),
         uri: created["uri"].as_str().unwrap_or("").to_string(),
         image: pick_thumb(&created["images"]),
+        owner_id: created["owner"]["id"].as_str().unwrap_or("").to_string(),
+        collaborative: false,
     })
+}
+
+/// Add `uris` to the end of a playlist the user can edit - `POST playlists/{id}/items`
+/// with `{"uris": [...]}`, at most 100 a call. Returns how many went in; on a failed
+/// chunk, the error (the chunks before it stay added).
+pub async fn add_to_playlist(
+    http: &reqwest::Client,
+    token: &str,
+    playlist_id: &str,
+    uris: &[String],
+) -> Result<usize, String> {
+    let mut added = 0;
+    for chunk in uris.chunks(100) {
+        sp_post_body(http, token, &format!("playlists/{playlist_id}/items"), serde_json::json!({ "uris": chunk })).await?;
+        added += chunk.len();
+    }
+    page_cache::forget(playlist_id);
+    Ok(added)
+}
+
+/// Remove every copy of each of `uris` from a playlist the user can edit -
+/// `DELETE playlists/{id}/items` with `{"items": [{"uri": ...}]}`, at most 100 a call.
+pub async fn remove_from_playlist(
+    http: &reqwest::Client,
+    token: &str,
+    playlist_id: &str,
+    uris: &[String],
+) -> Result<(), String> {
+    for chunk in uris.chunks(100) {
+        let items: Vec<Value> = chunk.iter().map(|u| serde_json::json!({ "uri": u })).collect();
+        sp_delete_body(http, token, &format!("playlists/{playlist_id}/items"), serde_json::json!({ "items": items })).await?;
+    }
+    page_cache::forget(playlist_id);
+    Ok(())
 }
 
 // ── Playlist library (follow / unfollow) ─────────────────────────────────────
@@ -1385,6 +1564,22 @@ pub async fn check_saved(http: &reqwest::Client, token: &str, track_id: &str) ->
         Some(v) => Ok(v.as_array().and_then(|a| a.first()).and_then(|b| b.as_bool()).unwrap_or(false)),
         None => Ok(false),
     }
+}
+
+/// Songs per `me/library/contains` request (Spotify takes at most 40 URIs a call).
+pub const CONTAINS_CHUNK: usize = 40;
+
+/// Which of `uris` (`spotify:track:<id>`) are in Liked Songs, in order: the same endpoint
+/// as [`check_saved`], [`CONTAINS_CHUNK`] songs a request.
+pub async fn check_saved_many(http: &reqwest::Client, token: &str, uris: &[String]) -> Result<Vec<bool>, String> {
+    let mut out = Vec::with_capacity(uris.len());
+    for chunk in uris.chunks(CONTAINS_CHUNK) {
+        let list = chunk.iter().map(|u| urlencode(u)).collect::<Vec<_>>().join(",");
+        let answer = sp_get(http, token, &format!("me/library/contains?uris={list}")).await?;
+        let flags = answer.as_ref().and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        out.extend((0..chunk.len()).map(|i| flags.get(i).and_then(|b| b.as_bool()).unwrap_or(false)));
+    }
+    Ok(out)
 }
 
 /// Save (`PUT`) or un-save (`DELETE`) a track in Liked Songs, via the host's
@@ -1585,6 +1780,32 @@ mod tests {
 
     use super::{parse_playlist, pick_thumb};
     use serde_json::json;
+
+    #[test]
+    fn pasted_spotify_references_are_recognised() {
+        use super::{parse_spotify_ref, RefKind};
+        let id = "37i9dQZF1DXcBWIGoYBM5M";
+        let cases = [
+            (format!("https://open.spotify.com/playlist/{id}?si=abc123"), RefKind::Playlist),
+            (format!("https://open.spotify.com/intl-de/album/{id}"), RefKind::Album),
+            (format!("open.spotify.com/track/{id}"), RefKind::Track),
+            (format!("https://open.spotify.com/embed/artist/{id}?utm_source=x"), RefKind::Artist),
+            (format!("https://open.spotify.com/user/someone/playlist/{id}"), RefKind::Playlist),
+            (format!("spotify:playlist:{id}"), RefKind::Playlist),
+            (format!("spotify:user:someone:playlist:{id}"), RefKind::Playlist),
+            (format!("  <spotify:track:{id}> "), RefKind::Track),
+            (id.to_string(), RefKind::Unknown),
+        ];
+        for (q, kind) in cases {
+            assert_eq!(parse_spotify_ref(&q), Some((kind, id.to_string())), "{q}");
+        }
+        // Words stay words, even ones shaped a little like a link or an id.
+        for q in ["daft punk", "open.spotify.com", "spotify:track:short", "spotify", "https://example.com/track/37i9dQZF1DXcBWIGoYBM5M", "37i9dQZF1DXcBWIGoYBM5", "37i9dQZF1DXcBWIGoYBM5M!"] {
+            assert_eq!(parse_spotify_ref(q), None, "{q}");
+        }
+        assert!(super::is_short_link("https://spotify.link/AbCdEf"));
+        assert!(!super::is_short_link("spotify link"));
+    }
 
     #[test]
     fn thumb_prefers_smallest_that_is_at_least_60px() {

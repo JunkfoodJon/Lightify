@@ -19,6 +19,12 @@ use slint::ComponentHandle;
 #[derive(Clone)]
 pub enum LocalCmd {
     ModeChanged(bool),
+    /// Back / forward through the views opened (the header's arrows, the mouse's
+    /// side buttons).
+    NavBack,
+    NavForward,
+    /// Open a view from a track's menu (Go to artist / Go to album).
+    GoTo(View),
     Scanned(Vec<LocalTrack>),
     ScanProgress(usize),
     NodeClick(usize),
@@ -61,6 +67,11 @@ pub enum LocalCmd {
     /// Whether history entries outside the library still exist, looked up on a thread
     /// of its own (a dead network share must not stall the worker).
     RecentChecked(Vec<(PathBuf, bool)>),
+    /// A row's heart (display row, and the track it showed).
+    Like(usize, Option<PathBuf>),
+    /// Spotify said these songs (`spotify:track:<id>`) are / aren't in Liked Songs: from
+    /// Local's own check, a like made here, or the player's heart.
+    LikedIs(Vec<(String, bool)>),
     // Explorer drag-over / drop (only acted on in Local mode)
     DropHover(Vec<PathBuf>),
     DropCancel,
@@ -106,7 +117,7 @@ pub enum LocalCmd {
 }
 
 /// What the track list shows.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum View {
     All,
     Artist(String),
@@ -359,6 +370,8 @@ pub struct LocalState {
     pending: Option<Pending>,
     /// The playlist id the delete confirmation is open for.
     delete_pending: Option<String>,
+    /// What the tree's "playing" marks were drawn for (`tree_marks`, `push_tree`).
+    tree_now: String,
     // RECENT: the local files played (newest first, with when), each added the moment it
     // starts — only from the local player, never Spotify. Read from disk on first use;
     // while the file is there but can't be read, plays are kept here and not saved
@@ -371,6 +384,18 @@ pub struct LocalState {
     /// the worker, `RecentChecked`), and whether a check is running.
     recent_known: std::collections::HashMap<PathBuf, bool>,
     recent_checking: bool,
+    /// The views opened before this one and after it (Back / Forward), kept across
+    /// restarts with the view itself (`lightify_shell_local_nav.json`).
+    back: Vec<View>,
+    fwd: Vec<View>,
+    /// The saved view was put back (once, when the library is first known).
+    nav_restored: bool,
+    /// Liked Songs as Spotify last said, for the songs the files name (`LocalTrack::spotify`).
+    sp_liked: std::collections::HashMap<String, bool>,
+    /// Songs already asked about (a check in flight or answered), so each is asked once a run.
+    sp_asked: std::collections::HashSet<String>,
+    /// Files with a heart of their own (they name no Spotify song), by `local_library::like_key`.
+    own_likes: std::collections::HashSet<String>,
 }
 
 impl Default for LocalState {
@@ -416,12 +441,145 @@ impl Default for LocalState {
             find_open: false,
             pending: None,
             delete_pending: None,
+            tree_now: String::new(),
             history: Vec::new(),
             history_loaded: false,
             rview: Vec::new(),
             recent_known: std::collections::HashMap::new(),
             recent_checking: false,
+            back: Vec::new(),
+            fwd: Vec::new(),
+            nav_restored: false,
+            sp_liked: std::collections::HashMap::new(),
+            sp_asked: std::collections::HashSet::new(),
+            own_likes: std::collections::HashSet::new(),
         }
+    }
+}
+
+/// Spotify's word on songs' likes, for Local's hearts (the player's heart and its
+/// checks call this from the worker loop).
+pub fn note_liked(pairs: Vec<(String, bool)>) {
+    if pairs.is_empty() {
+        return;
+    }
+    if let Some(tx) = DRAG_TX.get() {
+        send(tx, LocalCmd::LikedIs(pairs));
+    }
+}
+
+/// A row's heart: the Spotify song's Like when the file names one, else its own.
+fn row_liked(st: &LocalState, t: &LocalTrack) -> bool {
+    if t.spotify.is_empty() {
+        st.own_likes.contains(&local_library::like_key(&t.path))
+    } else {
+        st.sp_liked.get(&t.spotify).copied().unwrap_or(false)
+    }
+}
+
+/// Asks the signed-in worker about the songs the library's files name that weren't
+/// asked about yet this run (one request per 40 songs there).
+fn ask_likes(st: &mut LocalState, tx: &Tx) {
+    let mut uris: Vec<String> = Vec::new();
+    for t in &st.tracks {
+        if !t.spotify.is_empty() && st.sp_asked.insert(t.spotify.clone()) {
+            uris.push(t.spotify.clone());
+        }
+    }
+    if !uris.is_empty() {
+        let _ = tx.send(Cmd::LocalLikedCheck(uris));
+    }
+}
+
+// ── Browsing history: where Local was left, and Back / Forward ───────────────
+
+/// The most views Back remembers.
+const NAV_MAX: usize = 50;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Nav {
+    view: Option<View>,
+    #[serde(default)]
+    back: Vec<View>,
+    #[serde(default)]
+    fwd: Vec<View>,
+}
+
+fn nav_path() -> PathBuf {
+    lightify_core::config::data_dir().join("lightify_shell_local_nav.json")
+}
+
+fn save_nav(st: &LocalState) {
+    // Tests never touch the real settings folder.
+    if cfg!(test) {
+        return;
+    }
+    let nav = Nav { view: Some(st.view.clone()), back: st.back.clone(), fwd: st.fwd.clone() };
+    if let Ok(s) = serde_json::to_string_pretty(&nav) {
+        let _ = lightify_core::config::write_atomic(&nav_path(), s.as_bytes());
+    }
+}
+
+fn load_nav() -> Nav {
+    std::fs::read_to_string(nav_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Whether `v` can still be opened: a playlist deleted since is dropped from the history
+/// (an artist, album or folder the library lost just opens empty, as it would from the
+/// list on the left).
+fn view_alive(st: &LocalState, v: &View) -> bool {
+    match v {
+        View::Playlist(id) => st.playlists.iter().any(|p| &p.id == id),
+        _ => true,
+    }
+}
+
+/// Open `v` as a new step: what was showing goes on the Back list, Forward is dropped.
+fn go_to(st: &mut LocalState, v: View) {
+    if st.view != v {
+        let old = std::mem::replace(&mut st.view, v);
+        st.back.push(old);
+        if st.back.len() > NAV_MAX {
+            st.back.remove(0);
+        }
+        st.fwd.clear();
+    }
+    save_nav(st);
+}
+
+/// One step back (or forward): the view left goes on the other list.
+fn step(st: &mut LocalState, back: bool) -> bool {
+    loop {
+        let next = if back { st.back.pop() } else { st.fwd.pop() };
+        let Some(v) = next else { return false };
+        if !view_alive(st, &v) || v == st.view {
+            continue;
+        }
+        let old = std::mem::replace(&mut st.view, v);
+        if back {
+            st.fwd.push(old)
+        } else {
+            st.back.push(old)
+        }
+        save_nav(st);
+        return true;
+    }
+}
+
+/// Put back the view Local was left on (and its Back / Forward), once, unless the user
+/// already moved somewhere in the meantime.
+fn restore_nav(st: &mut LocalState) {
+    if std::mem::replace(&mut st.nav_restored, true) {
+        return;
+    }
+    if st.view != View::All || !st.back.is_empty() || !st.fwd.is_empty() {
+        return;
+    }
+    let nav = load_nav();
+    st.back = nav.back.into_iter().filter(|v| view_alive(st, v)).collect();
+    st.fwd = nav.fwd.into_iter().filter(|v| view_alive(st, v)).collect();
+    if let Some(v) = nav.view.filter(|v| view_alive(st, v)) {
+        st.view = v;
     }
 }
 
@@ -493,11 +651,14 @@ pub fn install(app: &MainWindow, tx: Tx) {
     wire!(on_local_mode_changed, |on| LocalCmd::ModeChanged(on));
     wire!(on_local_node_click, |i| LocalCmd::NodeClick(i.max(0) as usize));
     wire!(on_local_row_activate, |i| LocalCmd::RowActivate(i.max(0) as usize, ui_row(i)));
+    wire!(on_local_row_like, |i| LocalCmd::Like(i.max(0) as usize, ui_row(i)));
     wire!(on_local_row_select, |i, c, s| LocalCmd::RowSelect(i.max(0) as usize, c, s, ui_row(i)));
     wire!(on_local_row_clear_sel, | | LocalCmd::ClearSel);
     wire!(on_local_sort, |c| LocalCmd::Sort(c));
     wire!(on_local_find, | | LocalCmd::Find);
     wire!(on_local_rescan, | | LocalCmd::Rescan);
+    wire!(on_local_nav_back, | | LocalCmd::NavBack);
+    wire!(on_local_nav_forward, | | LocalCmd::NavForward);
     wire!(on_local_filter_edited, |t| LocalCmd::Filter(t.to_string()));
     wire!(on_local_toggle_play, | | LocalCmd::TogglePlay);
     wire!(on_local_prev, | | LocalCmd::Prev);
@@ -604,7 +765,10 @@ pub fn handle(st: &mut LocalState, cmd: LocalCmd, weak: &slint::Weak<MainWindow>
                     local_player::set_volume(st.volume);
                     st.tracks = local_library::cached();
                     st.playlists = local_library::playlists();
+                    st.own_likes = local_library::own_likes();
+                    restore_nav(st);
                     refresh(st, weak);
+                    ask_likes(st, tx);
                 }
                 if st.scanning.is_none() {
                     start_scan(st, weak, tx);
@@ -629,13 +793,46 @@ pub fn handle(st: &mut LocalState, cmd: LocalCmd, weak: &slint::Weak<MainWindow>
             st.scanned_once = true;
             st.tracks = tracks;
             st.playlists = local_library::playlists();
+            restore_nav(st);
             refresh(st, weak);
+            ask_likes(st, tx);
+        }
+        LocalCmd::Like(row, path) => {
+            let Some(row) = clicked_row(st, row, path.as_deref()) else { return };
+            let Some(&k) = st.shown.get(row) else { return };
+            let t = st.tracks[k].clone();
+            let on = !row_liked(st, &t);
+            if t.spotify.is_empty() {
+                if local_library::set_own_like(&t.path, on) {
+                    let key = local_library::like_key(&t.path);
+                    if on {
+                        st.own_likes.insert(key);
+                    } else {
+                        st.own_likes.remove(&key);
+                    }
+                }
+            } else {
+                // Shown at once; the worker's answer (or failure) settles it.
+                st.sp_liked.insert(t.spotify.clone(), on);
+                let _ = tx.send(Cmd::LocalLike(t.spotify.clone(), on));
+            }
+            push_rows(st, weak);
+        }
+        LocalCmd::LikedIs(pairs) => {
+            let mut changed = false;
+            for (uri, on) in pairs {
+                st.sp_asked.insert(uri.clone());
+                changed |= st.sp_liked.insert(uri, on) != Some(on);
+            }
+            if changed && st.on {
+                push_rows(st, weak);
+            }
         }
         LocalCmd::NodeClick(i) => {
             let Some((_, act, _)) = st.nodes.get(i).cloned() else { return };
             match act {
                 NodeAct::View(v) => {
-                    st.view = v;
+                    go_to(st, v);
                     st.sort = (-1, false);
                     clear_selection(st);
                     refresh(st, weak);
@@ -951,8 +1148,17 @@ pub fn handle(st: &mut LocalState, cmd: LocalCmd, weak: &slint::Weak<MainWindow>
             clear_selection(st);
             refresh(st, weak);
         }
+        LocalCmd::GoTo(v) => {
+            go_to(st, v);
+            st.sort = (-1, false);
+            clear_selection(st);
+            refresh(st, weak);
+            ui(weak, |a| a.set_local_now_open(false));
+        }
+        LocalCmd::NavBack => nav_step(st, true, weak),
+        LocalCmd::NavForward => nav_step(st, false, weak),
         LocalCmd::NodePlay(v) => {
-            st.view = v;
+            go_to(st, v);
             st.sort = (-1, false);
             clear_selection(st);
             refresh(st, weak);
@@ -1088,6 +1294,9 @@ pub fn row_menu(st: &LocalState, row: usize) -> Vec<CtxItem> {
         Cmd::Local(LocalCmd::MenuNewPlaylist(paths.clone())),
     ));
     if !many {
+        if let Some(t) = st.shown.get(row).and_then(|&k| st.tracks.get(k)) {
+            items.extend(goto_items(st, t));
+        }
         if let Some(p) = paths.first() {
             items.push(CtxItem::new(tr!("Show in folder"), Cmd::Local(LocalCmd::ShowInFolder(p.clone()))));
         }
@@ -1106,11 +1315,29 @@ pub fn row_menu(st: &LocalState, row: usize) -> Vec<CtxItem> {
     items
 }
 
+/// "Go to artist" / "Go to album" for one track, as the library tree files it (artists by
+/// album artist), leaving out the view already showing.
+fn goto_items(st: &LocalState, t: &local_library::LocalTrack) -> Vec<CtxItem> {
+    let mut items = Vec::new();
+    let artist = View::Artist(t.album_artist.clone());
+    if st.view != artist {
+        items.push(CtxItem::new(tr!("Go to artist"), Cmd::Local(LocalCmd::GoTo(artist))));
+    }
+    let album = View::Album(t.album.clone(), t.album_artist.clone());
+    if st.view != album {
+        items.push(CtxItem::new(tr!("Go to album"), Cmd::Local(LocalCmd::GoTo(album))));
+    }
+    items
+}
+
 pub fn queue_menu(st: &LocalState, i: usize) -> Vec<CtxItem> {
     let Some((src, path)) = st.qview.get(i) else { return Vec::new() };
     let mut items = Vec::new();
     if *src != QSrc::Current {
         items.push(CtxItem::new(tr!("Play now"), Cmd::Local(LocalCmd::QueueItemPlay(*src, path.clone()))));
+    }
+    if let Some(t) = st.tracks.iter().find(|t| &t.path == path) {
+        items.extend(goto_items(st, t));
     }
     items.push(CtxItem::new(tr!("Show in folder"), Cmd::Local(LocalCmd::ShowInFolder(path.clone()))));
     if *src != QSrc::Current {
@@ -1175,6 +1402,15 @@ fn add_and_rescan(st: &mut LocalState, paths: &[PathBuf], weak: &slint::Weak<Mai
     };
     crate::set_status(weak, msg);
     start_scan(st, weak, tx);
+}
+
+fn nav_step(st: &mut LocalState, back: bool, weak: &slint::Weak<MainWindow>) {
+    if step(st, back) {
+        st.sort = (-1, false);
+        clear_selection(st);
+        refresh(st, weak);
+        ui(weak, |a| a.set_local_now_open(false));
+    }
 }
 
 fn refresh(st: &mut LocalState, weak: &slint::Weak<MainWindow>) {
@@ -1439,28 +1675,49 @@ fn thousands(n: usize) -> String {
     out
 }
 
+/// What decides the tree's "playing" marks: the song's artist, album artist, album and
+/// genre, the folders and playlists it is in.
+fn tree_marks(st: &LocalState) -> String {
+    let Some(p) = st.now.as_ref() else { return String::new() };
+    let Some(t) = st.tracks.iter().find(|t| &t.path == p) else { return String::new() };
+    let folders: Vec<String> = st.folders.iter().filter(|f| t.path.starts_with(f)).map(|f| f.display().to_string()).collect();
+    let lists: Vec<&str> = st.playlists.iter().filter(|l| l.tracks.iter().any(|x| x == p)).map(|l| l.id.as_str()).collect();
+    format!("{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}", t.artist, t.album_artist, t.album, t.genre, folders.join("\u{2}"), lists.join("\u{2}"))
+}
+
 fn push_tree(st: &mut LocalState, weak: &slint::Weak<MainWindow>) {
     let mut nodes: Vec<(LocalNode, NodeAct, Option<String>)> = Vec::new();
     // Section labels are translated here, where they're shown.
-    let head = |label: &str, count: usize, kind: i32, open: bool, sel: bool| LocalNode {
+    let head = |label: &str, count: usize, kind: i32, open: bool, sel: bool, icon: i32| LocalNode {
         label: lightify_i18n::translate(label).into(),
         count: thousands(count).into(),
         kind,
         open,
         selected: sel,
         droppable: false,
+        icon,
+        initial: Default::default(),
+        hue: 0,
+        playing: false,
     };
-    let sub = |label: &str, count: usize, sel: bool, drop: bool| LocalNode {
+    let sub = |label: &str, count: usize, sel: bool, drop: bool, icon: i32, playing: bool| LocalNode {
         label: label.into(),
         count: thousands(count).into(),
         kind: 1,
         open: false,
         selected: sel,
         droppable: drop,
+        icon,
+        // An artist's avatar: the first letter, on one of six tints picked by the name.
+        initial: label.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default().into(),
+        hue: (label.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) % 6) as i32,
+        playing,
     };
     let flt = st.filters.clone();
     let lib: Vec<&LocalTrack> = st.tracks.iter().filter(|t| flt.passes(t)).collect();
-    nodes.push((head(lightify_i18n::tr_noop!("All music"), lib.len(), 3, false, st.view == View::All), NodeAct::View(View::All), None));
+    // The song playing, to mark the artist, album, genre, folder and playlists it is in.
+    let now: Option<&LocalTrack> = st.now.as_ref().and_then(|p| st.tracks.iter().find(|t| &t.path == p));
+    nodes.push((head(lightify_i18n::tr_noop!("All music"), lib.len(), 3, false, st.view == View::All, 1), NodeAct::View(View::All), None));
 
     let mut artists: BTreeMap<String, usize> = BTreeMap::new();
     let mut albums: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -1485,61 +1742,76 @@ fn push_tree(st: &mut LocalState, weak: &slint::Weak<MainWindow>) {
     let mut a: Vec<(String, usize)> = artists.into_iter().collect();
     a.sort_by_key(|x| ci(&x.0));
     let open = st.open.contains(&Section::Artists);
-    nodes.push((head(lightify_i18n::tr_noop!("Artists"), a.len(), 0, open, false), NodeAct::Toggle(Section::Artists), None));
+    nodes.push((head(lightify_i18n::tr_noop!("Artists"), a.len(), 0, open, false, 2), NodeAct::Toggle(Section::Artists), None));
     if open {
         for (name, n) in &a {
             let v = View::Artist(name.clone());
-            nodes.push((sub(&local_library::shown(name), *n, st.view == v, false), NodeAct::View(v), None));
+            let playing = now.is_some_and(|t| &t.album_artist == name || &t.artist == name);
+            nodes.push((sub(&local_library::shown(name), *n, st.view == v, false, 10, playing), NodeAct::View(v), None));
         }
     }
     let mut al: Vec<((String, String), usize)> = albums.into_iter().collect();
     al.sort_by_key(|x| ci(&x.0 .0));
     let open = st.open.contains(&Section::Albums);
-    nodes.push((head(lightify_i18n::tr_noop!("Albums"), al.len(), 0, open, false), NodeAct::Toggle(Section::Albums), None));
+    nodes.push((head(lightify_i18n::tr_noop!("Albums"), al.len(), 0, open, false, 3), NodeAct::Toggle(Section::Albums), None));
     if open {
         for ((album, aa), n) in &al {
             let v = View::Album(album.clone(), aa.clone());
-            nodes.push((sub(&format!("{} \u{00b7} {}", local_library::shown(album), local_library::shown(aa)), *n, st.view == v, false), NodeAct::View(v), None));
+            let playing = now.is_some_and(|t| &t.album == album && &t.album_artist == aa);
+            nodes.push((sub(&format!("{} \u{00b7} {}", local_library::shown(album), local_library::shown(aa)), *n, st.view == v, false, 11, playing), NodeAct::View(v), None));
         }
     }
     let mut g: Vec<(String, usize)> = genres.into_iter().collect();
     g.sort_by_key(|x| ci(&x.0));
     let open = st.open.contains(&Section::Genres);
-    nodes.push((head(lightify_i18n::tr_noop!("Genres"), g.len(), 0, open, false), NodeAct::Toggle(Section::Genres), None));
+    nodes.push((head(lightify_i18n::tr_noop!("Genres"), g.len(), 0, open, false, 4), NodeAct::Toggle(Section::Genres), None));
     if open {
         for (name, n) in &g {
             let v = View::Genre(name.clone());
-            nodes.push((sub(name, *n, st.view == v, false), NodeAct::View(v), None));
+            let playing = now.is_some_and(|t| &t.genre == name);
+            nodes.push((sub(name, *n, st.view == v, false, 12, playing), NodeAct::View(v), None));
         }
     }
     let folders = st.folders.clone();
     let open = st.open.contains(&Section::Folders);
-    nodes.push((head(lightify_i18n::tr_noop!("Folders"), folders.len(), 0, open, false), NodeAct::Toggle(Section::Folders), None));
+    nodes.push((head(lightify_i18n::tr_noop!("Folders"), folders.len(), 0, open, false, 5), NodeAct::Toggle(Section::Folders), None));
     if open {
         for f in &folders {
             let n = lib.iter().filter(|t| t.path.starts_with(f)).count();
             let label = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| f.display().to_string());
             let v = View::Folder(f.clone());
-            nodes.push((sub(&label, n, st.view == v, false), NodeAct::View(v), None));
+            let playing = now.is_some_and(|t| t.path.starts_with(f));
+            nodes.push((sub(&label, n, st.view == v, false, 13, playing), NodeAct::View(v), None));
         }
     }
     let recent = lib.len().min(200);
-    nodes.push((head(lightify_i18n::tr_noop!("Recently added"), recent, 3, false, st.view == View::Recent), NodeAct::View(View::Recent), None));
+    nodes.push((head(lightify_i18n::tr_noop!("Recently added"), recent, 3, false, st.view == View::Recent, 6), NodeAct::View(View::Recent), None));
     let open = st.open.contains(&Section::Playlists);
-    nodes.push((head(lightify_i18n::tr_noop!("Local playlists"), st.playlists.len(), 0, open, false), NodeAct::Toggle(Section::Playlists), None));
+    nodes.push((head(lightify_i18n::tr_noop!("Local playlists"), st.playlists.len(), 0, open, false, 7), NodeAct::Toggle(Section::Playlists), None));
     if open {
         for p in &st.playlists {
             let v = View::Playlist(p.id.clone());
-            nodes.push((sub(&p.name, p.tracks.len(), st.view == v, true), NodeAct::View(v), Some(p.id.clone())));
+            let playing = st.now.as_ref().is_some_and(|n| p.tracks.iter().any(|x| x == n));
+            nodes.push((sub(&p.name, p.tracks.len(), st.view == v, true, 14, playing), NodeAct::View(v), Some(p.id.clone())));
         }
-        let mut add = head(lightify_i18n::tr_noop!("New playlist"), 0, 2, false, false);
+        let mut add = head(lightify_i18n::tr_noop!("New playlist"), 0, 2, false, false, 0);
         add.count = "".into();
         nodes.push((add, NodeAct::NewPlaylist, None));
     }
     let rows: Vec<LocalNode> = nodes.iter().map(|n| n.0.clone()).collect();
     st.nodes = nodes;
+    // Under the tree: how much music that is.
+    let secs: u64 = lib.iter().map(|t| t.duration_ms).sum::<u64>() / 1000;
+    let foot = if lib.is_empty() {
+        String::new()
+    } else {
+        let time = if secs >= 3600 { format!("{} h {} m", secs / 3600, secs % 3600 / 60) } else { format!("{} m", secs / 60) };
+        format!("{} \u{00b7} {time}", plural(lib.len()))
+    };
+    st.tree_now = tree_marks(st);
     ui(weak, move |a| {
         a.set_local_nodes(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
+        a.set_local_tree_foot(foot.into());
     });
     push_kicker(st, weak);
 }
@@ -1573,6 +1845,7 @@ fn push_rows(st: &LocalState, weak: &slint::Weak<MainWindow>) {
                 time: fmt_time(t.duration_ms).into(),
                 playing,
                 selected: st.selected.contains(&i),
+                liked: row_liked(st, t),
             }
         })
         .collect();
@@ -1606,9 +1879,12 @@ fn push_rows(st: &LocalState, weak: &slint::Weak<MainWindow>) {
     };
     let (sc, sd, nsel) = (st.sort.0, st.sort.1, st.selected.len() as i32);
     let paths: Vec<PathBuf> = st.shown.iter().map(|&k| st.tracks[k].path.clone()).collect();
+    let (can_back, can_fwd) = (!st.back.is_empty(), !st.fwd.is_empty());
     ui(weak, move |a| {
         UI_ROWS.with(|r| *r.borrow_mut() = paths);
         apply_rows(&a, rows);
+        a.set_local_can_back(can_back);
+        a.set_local_can_fwd(can_fwd);
         a.set_local_title(title.into());
         a.set_local_stats(stats.into());
         a.set_local_empty(empty.into());
@@ -1976,13 +2252,19 @@ fn queue_play(st: &mut LocalState, src: QSrc, path: &Path, weak: &slint::Weak<Ma
     match queue_item(st, src, path) {
         Some(QSrc::Current) => local_player::seek(0),
         Some(QSrc::User(k)) => {
-            if let Some(p) = st.user_queue.remove(k) {
+            // The queued songs above it are passed too (they played next, from above).
+            st.user_queue.drain(..k);
+            if let Some(p) = st.user_queue.pop_front() {
                 play_path(st, p, 0);
                 push_rows(st, weak);
                 push_now(st, weak);
             }
         }
         Some(QSrc::Order(k)) => {
+            // The drawer lists the songs queued by hand above the list: a jump to a
+            // later row of the list passes them, as it passes the list rows before it.
+            // Kept, they played right after the clicked song, from above it.
+            st.user_queue.clear();
             st.pos = k;
             start_current(st, weak);
         }
@@ -2024,6 +2306,12 @@ fn on_player(st: &mut LocalState, ev: local_player::Event, weak: &slint::Weak<Ma
             set_next(st);
             push_rows(st, weak);
             push_now(st, weak);
+            // The tree marks the artist / album / folder / playlists playing.
+            // Only when the marks move (another artist, album, folder...): a rebuilt
+            // model on every song would cost a walk of the library each time.
+            if tree_marks(st) != st.tree_now {
+                push_tree(st, weak);
+            }
             ui(weak, |a| a.set_local_now_cover(slint::Image::default()));
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -2417,6 +2705,7 @@ pub fn shot(app: &MainWindow, variant: &str) {
                     disc_no: Some(1),
                     duration_ms: *ms,
                     added_at: 1_760_000_000 + (ai * 10 + k) as u64,
+                    spotify: String::new(),
                 });
             }
         }
@@ -2433,6 +2722,7 @@ pub fn shot(app: &MainWindow, variant: &str) {
                 disc_no: None,
                 duration_ms: *ms,
                 added_at: 1_759_000_000 + k as u64,
+                spotify: String::new(),
             });
         }
         st.folders = vec![root.clone(), PathBuf::from(r"D:\Downloads\Lightify")];
@@ -2587,6 +2877,35 @@ pub fn shot(app: &MainWindow, variant: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn back_and_forward_walk_the_views_opened() {
+        let mut st = LocalState::default();
+        let (a, b) = (View::Artist("A".into()), View::Album("X".into(), "A".into()));
+        go_to(&mut st, a.clone());
+        go_to(&mut st, b.clone());
+        go_to(&mut st, b.clone()); // the same view again is not a step
+        assert_eq!(st.back, [View::All, a.clone()]);
+        assert!(step(&mut st, true));
+        assert_eq!((st.view.clone(), st.fwd.clone()), (a.clone(), vec![b.clone()]));
+        assert!(step(&mut st, false));
+        assert_eq!(st.view, b);
+        assert!(step(&mut st, true) && step(&mut st, true));
+        assert_eq!(st.view, View::All);
+        assert!(!step(&mut st, true), "nothing further back");
+        // A new view drops Forward.
+        go_to(&mut st, View::Recent);
+        assert!(st.fwd.is_empty());
+        // A playlist deleted since is skipped.
+        go_to(&mut st, View::Playlist("gone".into()));
+        go_to(&mut st, View::All);
+        assert!(step(&mut st, true));
+        assert_eq!(st.view, View::Recent);
+        // The saved form reads back.
+        let json = serde_json::to_string(&Nav { view: Some(b.clone()), back: vec![a.clone()], fwd: vec![] }).unwrap();
+        let nav: Nav = serde_json::from_str(&json).unwrap();
+        assert_eq!((nav.view, nav.back), (Some(b), vec![a]));
+    }
+
     fn track(name: &str, ms: u64) -> LocalTrack {
         LocalTrack {
             path: PathBuf::from(format!("C:/m/{name}")),
@@ -2599,6 +2918,7 @@ mod tests {
             disc_no: None,
             duration_ms: ms,
             added_at: 0,
+            spotify: String::new(),
         }
     }
 

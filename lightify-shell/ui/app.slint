@@ -89,14 +89,18 @@ struct Trk { uri: string, name: string, artist: string, playable: bool, active: 
 // then holds the hit's own kind), header (a section title; `meta` = its link text),
 // recent (a past query). `art` = cover URL (the host resolves it into `search-art`);
 // `meta` on a track = its duration.
-struct SearchRow { name: string, sub: string, kind: string, selected: bool, art: string, meta: string }
+struct SearchRow { name: string, sub: string, kind: string, selected: bool, art: string, meta: string, uri: string, active: bool, playing: bool }
 // `pending`: 0 = a real queue row; 1 = a Beatport chart row being looked up on Spotify
 // right now; 2 = one waiting its turn (see the QUEUE panel's chart strip).
 struct SideRow { name: string, artist: string, time: string, playing: bool, selected: bool, pending: int }
 // One row of the DOWNLOADS sidebar. `progress` is 0..100; `state` is
 // 0 = queued/working, 1 = finished on disk, 2 = failed/unavailable.
 struct DlRow { name: string, sub: string, progress: int, state: int }
-struct BpItem { title: string, sub: string, selected: bool }
+// A "Fans also like" portrait on the artist page.
+struct ArtistChip { name: string, url: string, art: image }
+// One line of the info page's TRACK list; `accent` for where it plays from.
+struct InfoRow { label: string, value: string, accent: bool }
+struct BpItem { title: string, sub: string, selected: bool, uri: string, active: bool, playing: bool }
 struct DeviceRow { name: string, active: bool }
 struct CmdRow { title: string, hint: string }
 // One row of a right-click menu (`.ctx-menu-item`). `muted` = the action exists in
@@ -168,6 +172,7 @@ export global Icons {
     out property <string> gear: "M12 9a3 3 0 1 1 0 6a3 3 0 1 1 0-6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
     out property <string> close: "M6.5 6.5l11 11M17.5 6.5l-11 11";
     out property <string> back: "M14.5 6L8.5 12l6 6";
+    out property <string> forward: "M9.5 6l6 6-6 6";
     out property <string> note: "M9 18V6l10-2v12M6.5 15.5a2.5 2.5 0 1 1 0 5a2.5 2.5 0 1 1 0-5zM16.5 13.5a2.5 2.5 0 1 1 0 5a2.5 2.5 0 1 1 0-5z";
     out property <string> check: "M5 12.5l4.5 4.5L19 7.5";
     out property <string> play: "M8.5 5.5v13l11-6.5z";
@@ -252,6 +257,12 @@ component ListRow inherits Rectangle {
     callback clicked(x: length, y: length);
     // Right-click → open the row menu at the pointer (window coordinates).
     callback menu(mx: length, my: length);
+    // Songs are carried and the pointer is over this row (a playlist the drop adds to).
+    in property <bool> drop-hot: false;
+    // Where the row is in the window (read from a child: a scrolled ListView's repeated
+    // row leaves the scroll offset out of its own `absolute-position`).
+    out property <length> win-x: ta.absolute-position.x;
+    out property <length> win-y: ta.absolute-position.y;
     height: 52px;
     ta := TouchArea {
         clicked => { root.clicked(self.absolute-position.x + self.pressed-x, self.absolute-position.y + self.pressed-y); }
@@ -266,7 +277,9 @@ component ListRow inherits Rectangle {
     Rectangle {
         x: 6px; width: parent.width - 12px;
         border-radius: 12px;
-        background: root.active ? #1a1a1a : (ta.has-hover ? Pal.surface : transparent);
+        background: root.drop-hot ? Pal.accent.with-alpha(0.16) : root.active ? #1a1a1a : (ta.has-hover ? Pal.surface : transparent);
+        border-width: root.drop-hot ? 1px : 0px;
+        border-color: Pal.accent;
         animate background { duration: 150ms; }
     }
     HorizontalLayout {
@@ -369,6 +382,13 @@ component RowTouch inherits TouchArea {
     callback hold-move(content-y: length);
     callback hold-tick();
     callback hold-end();
+    // A press that moves SIDEWAYS before the hold time carries the row (window
+    // coordinates) — onto a playlist in the library. Up/down stays a plain click.
+    in property <bool> carryable: false;
+    callback carry-begin();
+    callback carry-move(x: length, y: length);
+    callback carry-end();
+    property <bool> carrying: false;
     property <bool> skip: false;
     property <bool> armed: false;
     property <bool> dragging: false;
@@ -416,14 +436,26 @@ component RowTouch inherits TouchArea {
                 root.dragging = false;
                 root.hold-end();
             }
+            if (root.carrying) {
+                root.carrying = false;
+                root.skip = true;
+                root.carry-end();
+            }
         }
     }
     moved => {
         if (root.armed && (abs(root.mouse-x - root.px) > 8px || abs(root.mouse-y - root.py) > 8px)) {
             root.armed = false;
+            if (root.carryable && abs(root.mouse-x - root.px) > abs(root.mouse-y - root.py)) {
+                root.carrying = true;
+                root.carry-begin();
+            }
         }
         if (root.dragging) {
             root.hold-move(root.row-y + root.mouse-y);
+        }
+        if (root.carrying) {
+            root.carry-move(root.absolute-position.x + root.mouse-x, root.absolute-position.y + root.mouse-y);
         }
     }
     clicked => {
@@ -639,6 +671,10 @@ component SideTrackRow inherits Rectangle {
     callback hold-tick();
     callback hold-end();
     callback remove();
+    in property <bool> carryable: false;
+    callback carry-begin();
+    callback carry-move(x: length, y: length);
+    callback carry-end();
     height: 48px;
     Rectangle {
         x: 6px; width: parent.width - 12px;
@@ -651,6 +687,7 @@ component SideTrackRow inherits Rectangle {
         selectable: root.selectable;
         row-y: root.y;
         has-selection: root.has-selection;
+        carryable: root.carryable;
         activate => { root.clicked(); }
         clear-sel => { root.clear-sel(); }
         menu-at(mx, my) => { root.menu(mx, my); }
@@ -659,6 +696,9 @@ component SideTrackRow inherits Rectangle {
         hold-move(y) => { root.hold-move(y); }
         hold-tick => { root.hold-tick(); }
         hold-end => { root.hold-end(); }
+        carry-begin => { root.carry-begin(); }
+        carry-move(x, y) => { root.carry-move(x, y); }
+        carry-end => { root.carry-end(); }
     }
     // No `alignment: start`: it packs children at their natural width and ignores
     // the text column's stretch, which left the timestamp floating mid-row.
@@ -882,13 +922,15 @@ component LibraryToolbar inherits Rectangle {
     in property <string> kicker: "";
     callback recent-clicked();
     callback alpha-clicked();
+    // "+": a new, empty playlist (the name prompt first).
+    callback new-clicked();
     height: 42px;
     HorizontalLayout {
         padding-left: 16px;
-        padding-right: 10px;
+        padding-right: 4px;
         padding-top: 6px;
         padding-bottom: 6px;
-        spacing: 8px;
+        spacing: 4px;
         Text {
             text: root.kicker;
             color: Pal.text3;
@@ -917,6 +959,7 @@ component LibraryToolbar inherits Rectangle {
                 }
             }
         }
+        VerticalLayout { alignment: center; IconBtn { cmds: "M12 5v14M5 12h14"; stroked: true; icon: 15px; box: 26px; clicked => { root.new-clicked(); } } }
     }
 }
 
@@ -930,6 +973,10 @@ component SearchResultRow inherits Rectangle {
     // search *tracks* only; playlist/album/artist hits just get a menu.
     in property <bool> selectable: false;
     in property <bool> selected: false;
+    // "Playing here" marks, as on a track row: the loaded song, or the playing
+    // playlist/album.
+    in property <bool> active: false;
+    in property <bool> playing: false;
     callback clicked();
     callback menu(mx: length, my: length);
     callback select-click(ctrl: bool, shift: bool);
@@ -948,7 +995,9 @@ component SearchResultRow inherits Rectangle {
     Rectangle {
         x: 6px; width: parent.width - 12px;
         border-radius: 10px;
-        background: root.selected ? Pal.surface2 : ((ta.has-hover && !root.is-header && !root.is-top) ? Pal.surface : transparent);
+        background: root.selected ? Pal.surface2
+            : (root.active && !root.is-top) ? #1a1a1a
+            : ((ta.has-hover && !root.is-header && !root.is-top) ? Pal.surface : transparent);
         border-width: root.selected ? 1px : 0px;
         border-color: Pal.accent.with-alpha(0.45);
     }
@@ -1011,7 +1060,20 @@ component SearchResultRow inherits Rectangle {
                 alignment: center;
                 spacing: 5px;
                 horizontal-stretch: 1;
-                Text { text: root.name; color: Pal.text; font-size: 18px; font-weight: 700; overflow: elide; }
+                HorizontalLayout {
+                    spacing: 7px;
+                    if root.active : VerticalLayout {
+                        alignment: center;
+                        Path {
+                            width: 15px; height: 15px;
+                            viewbox-width: 24; viewbox-height: 24;
+                            fill: transparent; stroke: root.playing ? Pal.accent : Pal.text3;
+                            stroke-width: 2px; stroke-line-cap: round;
+                            commands: Icons.bars;
+                        }
+                    }
+                    Text { text: root.name; color: root.active && root.playing ? Pal.accent : Pal.text; font-size: 18px; font-weight: 700; overflow: elide; }
+                }
                 Text {
                     // Each "… · top result" whole, so a translation can order it as it
                     // needs; with a credit, the type word and the name (Spotify's).
@@ -1073,8 +1135,18 @@ component SearchResultRow inherits Rectangle {
             alignment: center;
             spacing: 2px;
             horizontal-stretch: 1;
-            Text { text: root.name; color: Pal.text; font-size: 13px; font-weight: 500; overflow: elide; }
+            Text { text: root.name; color: root.active && root.playing ? Pal.accent : Pal.text; font-size: 13px; font-weight: 500; overflow: elide; }
             Text { text: root.sub; color: Pal.text3; font-size: TypeScale.small; overflow: elide; }
+        }
+        if root.active : VerticalLayout {
+            alignment: center;
+            Path {
+                width: 15px; height: 15px;
+                viewbox-width: 24; viewbox-height: 24;
+                fill: transparent; stroke: root.playing ? Pal.accent : Pal.text3;
+                stroke-width: 2px; stroke-line-cap: round;
+                commands: Icons.bars;
+            }
         }
         if root.kind == "track" && root.meta != "" : Text {
             text: root.meta;
@@ -1119,6 +1191,9 @@ component BpRow inherits Rectangle {
     in property <string> sub;
     in property <bool> selectable: true;
     in property <bool> selected: false;
+    // "Playing here": the row's Spotify match is the loaded song.
+    in property <bool> active: false;
+    in property <bool> playing: false;
     callback clicked();
     callback menu(mx: length, my: length);
     callback select-click(ctrl: bool, shift: bool);
@@ -1132,7 +1207,7 @@ component BpRow inherits Rectangle {
     Rectangle {
         x: 6px; width: parent.width - 12px;
         border-radius: 10px;
-        background: root.selected ? Pal.surface2 : (ta.has-hover ? Pal.surface : transparent);
+        background: root.selected ? Pal.surface2 : root.active ? #1a1a1a : (ta.has-hover ? Pal.surface : transparent);
         border-width: root.selected ? 1px : 0px;
         border-color: Pal.accent.with-alpha(0.45);
     }
@@ -1153,11 +1228,21 @@ component BpRow inherits Rectangle {
         padding-left: 16px;
         padding-right: 16px;
         spacing: 9px;
+        if root.active : VerticalLayout {
+            alignment: center;
+            Path {
+                width: 15px; height: 15px;
+                viewbox-width: 24; viewbox-height: 24;
+                fill: transparent; stroke: root.playing ? Pal.accent : Pal.text3;
+                stroke-width: 2px; stroke-line-cap: round;
+                commands: Icons.bars;
+            }
+        }
         VerticalLayout {
             alignment: center;
             spacing: 1px;
             horizontal-stretch: 1;
-            Text { text: root.title; color: Pal.text; font-size: 13px; font-weight: 500; overflow: elide; }
+            Text { text: root.title; color: root.active && root.playing ? Pal.accent : Pal.text; font-size: 13px; font-weight: 500; overflow: elide; }
             Text { text: root.sub; color: Pal.text3; font-size: 11px; font-family: Fonts.mono; overflow: elide; }
         }
         if root.selected : VerticalLayout {
@@ -1532,9 +1617,13 @@ component CodeBox inherits Rectangle {
 
 // One row of the library tree. kind: 0 section header (Artists, Albums…), 1 item
 // under an open section, 2 the "New playlist" row.
-struct LocalNode { label: string, count: string, kind: int, open: bool, selected: bool, droppable: bool }
+// `icon`: 1 all music, 2 artists, 3 albums, 4 genres, 5 folders, 6 recently added, 7
+// playlists (section heads); 10 an artist, 11 an album, 12 a genre, 13 a folder, 14 a
+// playlist (items). `initial` + `hue` draw an artist's avatar; `playing`: the song
+// playing is in it.
+struct LocalNode { label: string, count: string, kind: int, open: bool, selected: bool, droppable: bool, icon: int, initial: string, hue: int, playing: bool }
 // One row of the track list. `num` is the position (or ▶ while playing).
-struct LocalRow { num: string, title: string, artist: string, album: string, time: string, playing: bool, selected: bool }
+struct LocalRow { num: string, title: string, artist: string, album: string, time: string, playing: bool, selected: bool, liked: bool }
 // A folder "Find music on this PC" suggests.
 struct LocalCand { name: string, path: string, count: string, on: bool, added: bool }
 // A file-type chip in the Local filters (MP3, FLAC, …): shown when `on`.
@@ -1586,9 +1675,21 @@ component LocalTreeRow inherits Rectangle {
     out property <length> win-y: ta.absolute-position.y;
     callback menu(mx: length, my: length);
     // kind: 0 a section head (chevron), 1 an item, 2 "+ New playlist", 3 a head that
-    // is itself a view (All music, Recently added: no chevron, label aligned with heads).
+    // is itself a view (All music, Recently added: no chevron).
     property <bool> head: root.node.kind == 0 || root.node.kind == 3;
-    height: root.head ? 32px : 28px;
+    property <string> glyph:
+        root.node.icon == 1 ? Icons.note
+        : root.node.icon == 2 || root.node.icon == 10 ? "M12 11.5a3.5 3.5 0 1 0 0-7a3.5 3.5 0 1 0 0 7zM5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"
+        : root.node.icon == 3 || root.node.icon == 11 ? "M12 3.5a8.5 8.5 0 1 1 0 17a8.5 8.5 0 1 1 0-17zM12 10a2 2 0 1 1 0 4a2 2 0 1 1 0-4z"
+        : root.node.icon == 4 || root.node.icon == 12 ? "M4 4h7.5l8.5 8.5-7.5 7.5L4 11.5zM8.2 8.2h.01"
+        : root.node.icon == 5 || root.node.icon == 13 ? "M3.5 7a1.5 1.5 0 0 1 1.5-1.5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z"
+        : root.node.icon == 6 ? Icons.recent
+        : root.node.icon == 7 || root.node.icon == 14 ? Icons.queue
+        : "M12 5v14M5 12h14";
+    property <color> hue-col:
+        root.node.hue == 0 ? #2f4a40 : root.node.hue == 1 ? #3d3d5c : root.node.hue == 2 ? #54402f
+        : root.node.hue == 3 ? #2f4554 : root.node.hue == 4 ? #52304a : #46512f;
+    height: root.head ? 34px : 30px;
     Rectangle {
         x: 6px; width: parent.width - 12px;
         border-radius: 9px;
@@ -1596,6 +1697,13 @@ component LocalTreeRow inherits Rectangle {
             : root.node.selected ? Pal.surface2 : (ta.has-hover ? Pal.surface : transparent);
         border-width: root.drop-hot ? 1px : 0px;
         border-color: Pal.accent;
+        animate background { duration: 120ms; }
+    }
+    // The open view: a short accent bar at the row's left edge.
+    if root.node.selected && !root.head : Rectangle {
+        x: 6px; y: (parent.height - 14px) / 2;
+        width: 3px; height: 14px; border-radius: 1.5px;
+        background: Pal.accent;
     }
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -1607,25 +1715,35 @@ component LocalTreeRow inherits Rectangle {
         }
     }
     HorizontalLayout {
-        padding-left: root.node.kind == 0 ? 20px : root.node.kind == 3 ? 39px : (root.node.kind == 2 ? 42px : 44px);
-        padding-right: 18px;
-        spacing: 8px;
-        if root.node.kind == 0 : VerticalLayout {
+        padding-left: root.head ? 18px : (root.node.kind == 2 ? 30px : 30px);
+        padding-right: 14px;
+        spacing: 9px;
+        // Heads and items: the section's glyph; an artist: a lettered avatar.
+        VerticalLayout {
             alignment: center;
-            Path {
-                width: 11px; height: 11px;
-                viewbox-width: 24; viewbox-height: 24;
-                fill: transparent; stroke: Pal.faint; stroke-width: 2px; stroke-line-cap: round;
-                commands: root.node.open ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6";
+            if root.node.icon == 10 : Rectangle {
+                width: 20px; height: 20px; border-radius: 10px;
+                background: root.hue-col;
+                Text {
+                    text: root.node.initial;
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    font-size: 10.5px; font-weight: 700; color: #e8e8e8;
+                }
             }
-        }
-        if root.node.kind == 2 : VerticalLayout {
-            alignment: center;
-            Path {
-                width: 11px; height: 11px;
-                viewbox-width: 24; viewbox-height: 24;
-                fill: transparent; stroke: Pal.text3; stroke-width: 2px; stroke-line-cap: round;
-                commands: "M12 5v14M5 12h14";
+            if root.node.icon != 10 : Rectangle {
+                width: root.head ? 16px : 20px; height: root.head ? 16px : 20px;
+                Path {
+                    width: root.head ? 15px : 13px; height: self.width;
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    viewbox-width: 24; viewbox-height: 24;
+                    fill: transparent;
+                    stroke: root.node.playing ? Pal.accent
+                        : root.node.selected || ta.has-hover ? Pal.text2
+                        : root.head ? Pal.text3 : Pal.faint;
+                    stroke-width: root.head ? 1.8px : 1.6px;
+                    stroke-line-cap: round; stroke-line-join: round;
+                    commands: root.glyph;
+                }
             }
         }
         Text {
@@ -1634,14 +1752,47 @@ component LocalTreeRow inherits Rectangle {
             horizontal-stretch: 1;
             overflow: elide;
             font-size: root.head ? 13px : 12.5px;
-            color: root.drop-hot || root.node.selected ? Pal.text : (root.node.kind == 2 ? Pal.text3 : (ta.has-hover ? Pal.text : Pal.text2));
+            font-weight: root.head ? 600 : (root.node.selected ? 600 : 400);
+            color: root.node.playing ? Pal.accent
+                : root.drop-hot || root.node.selected ? Pal.text
+                : root.node.kind == 2 ? (ta.has-hover ? Pal.text : Pal.text3)
+                : root.head ? (ta.has-hover ? Pal.text : Pal.text2)
+                : (ta.has-hover ? Pal.text : Pal.text2);
         }
-        Text {
-            text: root.node.count;
-            vertical-alignment: center;
-            font-size: 10.5px;
-            font-family: Fonts.mono;
-            color: Pal.faint;
+        // Playing here: the bars.
+        if root.node.playing : VerticalLayout {
+            alignment: center;
+            Path {
+                width: 13px; height: 13px;
+                viewbox-width: 24; viewbox-height: 24;
+                fill: transparent; stroke: Pal.accent; stroke-width: 2px; stroke-line-cap: round;
+                commands: Icons.bars;
+            }
+        }
+        if root.node.count != "" : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                width: cnt.preferred-width + (root.head ? 12px : 0px);
+                border-radius: 9px;
+                background: root.head ? Pal.card : transparent;
+                cnt := Text {
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    text: root.node.count;
+                    font-size: 10.5px;
+                    font-family: Fonts.mono;
+                    color: root.head ? Pal.text3 : Pal.faint;
+                }
+            }
+        }
+        if root.node.kind == 0 : VerticalLayout {
+            alignment: center;
+            Path {
+                width: 11px; height: 11px;
+                viewbox-width: 24; viewbox-height: 24;
+                fill: transparent; stroke: ta.has-hover ? Pal.text2 : Pal.faint; stroke-width: 2px; stroke-line-cap: round;
+                commands: root.node.open ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6";
+            }
         }
     }
 }
@@ -1652,6 +1803,8 @@ component LocalTrackRow inherits Rectangle {
     in property <LocalRow> t;
     in property <bool> has-selection;
     callback activate();
+    // The row's heart: its Spotify song's Like when the file names one, else its own.
+    callback like();
     callback select(ctrl: bool, shift: bool);
     callback clear-sel();
     callback menu(mx: length, my: length);
@@ -1662,7 +1815,7 @@ component LocalTrackRow inherits Rectangle {
     callback hold-tick();
     callback hold-end();
     // Press a SELECTED row and move before the hold time → carry the selection (onto
-    // a playlist in the tree).
+    // a playlist in the tree); any row moved sideways carries itself.
     callback carry-begin();
     callback carry-move(x: length, y: length);
     callback carry-end();
@@ -1730,9 +1883,11 @@ component LocalTrackRow inherits Rectangle {
         }
         moved => {
             if (root.armed && (abs(self.mouse-x - root.px) > 8px || abs(self.mouse-y - root.py) > 8px)) {
-                // Moved before the hold: a carry from a selected row, else just a click.
+                // Moved before the hold: a carry from a selected row (the selection), or a
+                // sideways move on any row (that row alone, toward the playlists on the
+                // left); else just a click.
                 root.armed = false;
-                if (root.t.selected) {
+                if (root.t.selected || abs(self.mouse-x - root.px) > abs(self.mouse-y - root.py)) {
                     root.carrying = true;
                     root.carry-begin();
                 }
@@ -1780,6 +1935,19 @@ component LocalTrackRow inherits Rectangle {
         }
         Text { horizontal-stretch: 3; preferred-width: 0px; min-width: 0px; text: root.t.artist; vertical-alignment: center; overflow: elide; font-size: 13px; color: Pal.text2; }
         Text { horizontal-stretch: 3; preferred-width: 0px; min-width: 0px; text: root.t.album; vertical-alignment: center; overflow: elide; font-size: 13px; color: Pal.text3; }
+        // Faint until the row is under the pointer; heart-pink when liked.
+        VerticalLayout {
+            alignment: center;
+            IconBtn {
+                cmds: Icons.heart;
+                stroked: true;
+                fill-too: root.t.liked;
+                tint: root.t.liked ? Pal.heart : (ta.has-hover ? Pal.text3 : Pal.faint);
+                hover-tint: Pal.heart;
+                icon: 14px; box: 24px;
+                clicked => { root.like(); }
+            }
+        }
         Text { width: 40px; text: root.t.time; vertical-alignment: center; horizontal-alignment: right; font-size: 11px; font-family: Fonts.mono; color: Pal.text3; }
     }
 }
@@ -1876,7 +2044,7 @@ component VolumeTrack inherits Rectangle {
 component LocalVolume inherits Rectangle {
     in property <float> value;
     callback scrubbed(v: float);
-    height: 16px;
+    height: 14px;
     property <float> shown: ta.pressed ? clamp(ta.mouse-x / self.width, 0, 1) : root.value;
     VolumeTrack { width: parent.width; height: parent.height; shown: root.shown; lit: ta.has-hover || ta.pressed; }
     ta := TouchArea {
@@ -2035,6 +2203,13 @@ component LocalNowView inherits Rectangle {
     callback set-volume(float);
     callback toggle-shuffle();
     callback cycle-repeat();
+    // As the native now-playing pane: a click on the view (never a control) closes the
+    // drawer first, then the library tree; a double-click grows the cover over the whole
+    // view (`expand`, the window's `art-expand`, shared with the native pane) unless its
+    // clicks were spent closing those.
+    callback pane-click();
+    callback pane-double-click();
+    in property <float> expand: 0;
     // The cover follows the view's size. Set from change handlers, not a binding: the
     // cover is part of the view's own size request (as `npane.art-size`).
     property <length> art-size: 236px;
@@ -2047,6 +2222,8 @@ component LocalNowView inherits Rectangle {
     changed width => { self.fit-art(); }
     changed height => { self.fit-art(); }
     bgta := TouchArea {
+        clicked => { root.pane-click(); }
+        double-clicked => { root.pane-double-click(); }
         pointer-event(e) => {
             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
                 root.bg-menu(bgta.absolute-position.x + bgta.mouse-x, bgta.absolute-position.y + bgta.mouse-y);
@@ -2061,12 +2238,49 @@ component LocalNowView inherits Rectangle {
         height: self.width;
         x: (root.width - self.width) / 2;
         y: cov.absolute-position.y - root.absolute-position.y + (cov.height - self.height) / 2 + 12px;
-        visible: !root.glow-baked;
+        visible: !root.glow-baked && root.expand < 0.999;
+        opacity: 1 - root.expand;
         background: @radial-gradient(circle, root.glow 0%, transparent 60%);
         init => { root.glow-geom(self.x + self.width / 2, self.y + self.height / 2, self.width); }
         changed x => { root.glow-geom(self.x + self.width / 2, self.y + self.height / 2, self.width); }
         changed y => { root.glow-geom(self.x + self.width / 2, self.y + self.height / 2, self.width); }
         changed width => { root.glow-geom(self.x + self.width / 2, self.y + self.height / 2, self.width); }
+    }
+    // The expanded cover: grows out of the cover's own box to the whole view, behind
+    // the controls, darkened toward the bottom so the title and buttons stay readable.
+    if root.expand > 0.001 : Rectangle {
+        property <length> ax: (root.width - cov.width) / 2;
+        property <length> ay: cov.absolute-position.y - root.absolute-position.y;
+        x: self.ax * (1 - root.expand);
+        y: self.ay * (1 - root.expand);
+        width: cov.width + (root.width - cov.width) * root.expand;
+        height: cov.height + (root.height - cov.height) * root.expand;
+        border-radius: 14px * (1 - root.expand);
+        clip: true;
+        background: @linear-gradient(145deg, #171717 0%, #0e0e0e 100%);
+        Image { source: root.art-img; width: 100%; height: 100%; image-fit: cover; }
+        Rectangle {
+            y: -parent.height * 0.24;
+            height: parent.height * 1.24;
+            opacity: root.expand;
+            background: @radial-gradient(circle, #0a0a0a00 0%, #0a0a0a00 50%, #0a0a0a99 100%);
+        }
+        Rectangle {
+            y: parent.height * 0.34;
+            height: parent.height * 0.66;
+            opacity: root.expand;
+            background: @linear-gradient(180deg, #0a0a0a00 0%, #0a0a0ae6 100%);
+        }
+        exta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.pane-click(); }
+            double-clicked => { root.pane-double-click(); }
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                    root.bg-menu(exta.absolute-position.x + exta.mouse-x, exta.absolute-position.y + exta.mouse-y);
+                }
+            }
+        }
     }
     VerticalLayout {
         alignment: center;
@@ -2081,8 +2295,15 @@ component LocalNowView inherits Rectangle {
                 border-width: 1px;
                 border-color: #ffffff10;
                 background: @linear-gradient(145deg, #2b3a44 0%, #17242b 55%, #101a1f 100%);
+                opacity: 1 - root.expand;
+                visible: root.expand < 0.999;
                 Image { source: root.art-img; width: 100%; height: 100%; image-fit: cover; }
-                TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+                // As the native cover: click closes the drawer / tree, double-click grows it.
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.pane-click(); }
+                    double-clicked => { root.pane-double-click(); }
+                }
             }
         }
         VerticalLayout {
@@ -2105,28 +2326,29 @@ component LocalNowView inherits Rectangle {
         }
         HorizontalLayout {
             alignment: center;
-            spacing: 16px;
+            spacing: 12px;
             VerticalLayout { alignment: center; IconBtn { cmds: Icons.shuffle; stroked: true; icon: 18px; box: 36px; is-active: root.shuffle; clicked => { root.toggle-shuffle(); } } }
-            VerticalLayout { alignment: center; IconBtn { cmds: Icons.prev; stroked: true; fill-too: true; tint: Pal.text; icon: 20px; box: 38px; clicked => { root.prev(); } } }
+            VerticalLayout { alignment: center; IconBtn { cmds: Icons.prev; stroked: true; fill-too: true; tint: Pal.text; icon: 21px; box: 42px; clicked => { root.prev(); } } }
             Rectangle {
                 width: 54px; height: 54px; border-radius: 27px;
-                background: bplta.has-hover ? Pal.accent.brighter(0.2) : Pal.accent;
+                background: bplta.pressed ? Pal.accent.darker(0.15) : (bplta.has-hover ? Pal.accent.brighter(0.2) : Pal.accent);
+                animate background { duration: 150ms; }
                 bplta := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-play(); } }
                 Path {
-                    width: 20px; height: 20px;
+                    width: 23px; height: 23px;
                     x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
                     viewbox-width: 24; viewbox-height: 24;
                     fill: Pal.ink;
                     commands: root.playing ? Icons.pause : Icons.play;
                 }
             }
-            VerticalLayout { alignment: center; IconBtn { cmds: Icons.next; stroked: true; fill-too: true; tint: Pal.text; icon: 20px; box: 38px; clicked => { root.next(); } } }
+            VerticalLayout { alignment: center; IconBtn { cmds: Icons.next; stroked: true; fill-too: true; tint: Pal.text; icon: 21px; box: 42px; clicked => { root.next(); } } }
             VerticalLayout {
                 alignment: center;
                 Rectangle {
                     width: 36px; height: 36px;
                     IconBtn { cmds: Icons.repeat; stroked: true; icon: 18px; box: 36px; is-active: root.repeat != 0; clicked => { root.cycle-repeat(); } }
-                    if root.repeat == 2 : Text { text: "1"; x: 25px; y: 4px; font-size: 9px; font-family: Fonts.mono; color: Pal.text; }
+                    if root.repeat == 2 : Text { x: parent.width - self.width - 5px; y: 2px; text: "1"; font-size: 9px; font-weight: 700; font-family: Fonts.mono; color: Pal.text; }
                 }
             }
         }
@@ -2156,8 +2378,260 @@ component LocalNowView inherits Rectangle {
     }
 }
 
+// An info-page action: icon + label pill; `on` lights it (Liked). Reports where it was
+// clicked (window coordinates), for a menu it opens to sit there.
+component InfoChip inherits Rectangle {
+    in property <string> cmds;
+    in property <string> label;
+    in property <bool> on: false;
+    callback clicked(x: length, y: length);
+    height: 30px;
+    width: lbl.preferred-width + 44px;
+    border-radius: 15px;
+    border-width: 1px;
+    border-color: root.on ? Pal.accent.with-alpha(0.6) : (cta.has-hover ? Pal.border-strong : Pal.border-hi);
+    background: root.on ? Pal.accent.with-alpha(0.14) : (cta.has-hover ? Pal.surface : Pal.card);
+    animate background, border-color { duration: 150ms; }
+    cta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+    }
+    HorizontalLayout {
+        padding-left: 11px; padding-right: 13px; spacing: 7px;
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 14px; height: 14px;
+                viewbox-width: 24; viewbox-height: 24;
+                fill: root.on ? Pal.accent : transparent;
+                stroke: root.on ? Pal.accent : (cta.has-hover ? Pal.text : Pal.text2);
+                stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round;
+                commands: root.cmds;
+            }
+        }
+        lbl := Text { text: root.label; vertical-alignment: center; font-size: 12px; font-weight: 500; color: cta.has-hover || root.on ? Pal.text : Pal.text2; }
+    }
+}
+
+// The now-playing info page (owner-approved mockup, 2026-12-05): the song's details,
+// the artists fans also like and what plays next, over the now-playing pane. Opened by
+// clicking the song title; the round chevron (or the mouse's Back button) closes it.
+component InfoPage inherits Rectangle {
+    in property <string> title;
+    in property <string> artist;
+    in property <string> album-line;
+    in property <image> art;
+    in property <[InfoRow]> rows;
+    in property <[ArtistChip]> related;
+    in property <[SideRow]> next;
+    in property <bool> playing;
+    in property <bool> shuffle;
+    in property <bool> repeat-on;
+    in property <bool> repeat-one;
+    callback close();
+    callback open-related(int);
+    callback toggle-play();
+    callback prev();
+    callback next-track();
+    callback toggle-shuffle();
+    callback cycle-repeat();
+    // The album colour, glowing behind the cover (as on the now-playing pane).
+    in property <color> glow: transparent;
+    // Like / Liked: only for the song playing (its saved state is known).
+    in property <bool> can-like: false;
+    in property <bool> liked: false;
+    // The action row: 0 like, 1 add to playlist, 2 add to queue, 3 station, 4 download,
+    // 5 share; (x, y) where it was clicked.
+    callback action(int, length, length);
+    background: Pal.bg;
+    // The cover follows the pane's height, so the transport always fits.
+    property <length> art-size: clamp(self.height * 0.27, 120px, 240px);
+    // Clicks on the page stay on it (the pane below would close the sidebars).
+    TouchArea { }
+    // The album-colour glow behind the cover.
+    Rectangle {
+        width: root.art-size * 2.4;
+        height: self.width;
+        x: 24px + root.art-size / 2 - self.width / 2;
+        y: 14px + 32px + 14px + root.art-size / 2 - self.height / 2;
+        background: @radial-gradient(circle, root.glow 0%, transparent 62%);
+        opacity: 0.85;
+    }
+    VerticalLayout {
+        padding-left: 24px; padding-right: 24px; padding-top: 14px; padding-bottom: 12px;
+        spacing: 14px;
+        HorizontalLayout {
+            height: 32px;
+            vertical-stretch: 0;
+            spacing: 10px;
+            Rectangle {
+                width: 32px; height: 32px;
+                border-radius: 16px;
+                background: ibta.has-hover ? Pal.surface : Pal.card;
+                border-width: 1px;
+                border-color: Pal.border;
+                ibta := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+                Path {
+                    x: 9px; y: 9px; width: 14px; height: 14px;
+                    viewbox-width: 24; viewbox-height: 24;
+                    commands: "M15 5l-7 7 7 7";
+                    fill: transparent;
+                    stroke: ibta.has-hover ? Pal.text : Pal.text2;
+                    stroke-width: 2.2px; stroke-line-cap: round; stroke-line-join: round;
+                }
+            }
+            Text { text: @tr("// now playing \u{00b7} info"); vertical-alignment: center; font-size: 11px; font-family: Fonts.mono; color: Pal.text3; }
+        }
+        HorizontalLayout {
+            spacing: 24px;
+            vertical-stretch: 0;
+            VerticalLayout {
+                width: max(root.art-size, 180px);
+                spacing: 3px;
+                alignment: start;
+                Rectangle {
+                    width: root.art-size; height: root.art-size;
+                    border-radius: 10px; clip: true;
+                    background: Pal.surface2;
+                    Image { width: 100%; height: 100%; source: root.art; image-fit: cover; }
+                }
+                Rectangle { height: 8px; }
+                Text { text: root.title; font-size: 18px; font-weight: 700; color: Pal.text; overflow: elide; }
+                Text { text: root.artist; font-size: 13px; color: Pal.accent; overflow: elide; }
+                Text { text: root.album-line; font-size: 12px; color: Pal.text3; overflow: elide; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 6px;
+                alignment: start;
+                Text { text: @tr("TRACK"); font-size: 11px; font-family: Fonts.mono; color: Pal.text3; }
+                for r in root.rows : HorizontalLayout {
+                    spacing: 10px;
+                    Text { width: 110px; text: r.label; font-size: 12px; color: Pal.text3; }
+                    Text { horizontal-stretch: 1; text: r.value; font-size: 12px; color: r.accent ? Pal.accent : Pal.text; overflow: elide; }
+                }
+                if root.related.length > 0 : Rectangle { height: 10px; }
+                if root.related.length > 0 : Text { text: @tr("FANS ALSO LIKE"); font-size: 11px; font-family: Fonts.mono; color: Pal.text3; }
+                if root.related.length > 0 : Rectangle {
+                    height: 96px;
+                    clip: true;
+                    for a[i] in root.related : Rectangle {
+                        x: i * 78px;
+                        width: 74px;
+                        // Only whole chips.
+                        visible: (i + 1) * 78px <= parent.width + 4px;
+                        height: parent.height;
+                        border-radius: 8px;
+                        background: ifta.has-hover ? Pal.surface : transparent;
+                        ifta := TouchArea { mouse-cursor: pointer; clicked => { root.open-related(i); } }
+                        Rectangle {
+                            x: (parent.width - 52px) / 2;
+                            y: 4px;
+                            width: 52px; height: 52px;
+                            border-radius: 26px;
+                            clip: true;
+                            background: Pal.surface2;
+                            if a.art.width > 0 : Image { source: a.art; width: parent.width; height: parent.height; image-fit: cover; }
+                            if a.art.width == 0 : Path {
+                                width: 20px; height: 20px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                viewbox-width: 24; viewbox-height: 24;
+                                fill: Pal.faint;
+                                commands: "M12 12a4 4 0 100-8 4 4 0 000 8zm0 2c-4 0-8 2-8 5v1h16v-1c0-3-4-5-8-5z";
+                            }
+                        }
+                        Text {
+                            x: 2px; y: 62px;
+                            width: parent.width - 4px;
+                            height: parent.height - 64px;
+                            text: a.name;
+                            color: ifta.has-hover ? Pal.text : Pal.text2;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: top;
+                            wrap: word-wrap;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+        // What can be done with the song, without a right-click.
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            alignment: start;
+            if root.can-like : InfoChip { cmds: Icons.heart; label: root.liked ? @tr("Liked") : @tr("Like"); on: root.liked; clicked(x, y) => { root.action(0, x, y); } }
+            InfoChip { cmds: "M12 5v14M5 12h14"; label: @tr("Add to playlist"); clicked(x, y) => { root.action(1, x, y); } }
+            InfoChip { cmds: Icons.add-queue; label: @tr("Queue"); clicked(x, y) => { root.action(2, x, y); } }
+            InfoChip { cmds: Icons.station; label: @tr("Station"); clicked(x, y) => { root.action(3, x, y); } }
+            InfoChip { cmds: Icons.download; label: @tr("Download"); clicked(x, y) => { root.action(4, x, y); } }
+            InfoChip { cmds: "M8.5 13.5l7-3.5M8.5 10.5l7 3.5M6 9.5a2.5 2.5 0 1 1 0 5a2.5 2.5 0 1 1 0-5zM18 5a2.5 2.5 0 1 1 0 5a2.5 2.5 0 1 1 0-5zM18 14a2.5 2.5 0 1 1 0 5a2.5 2.5 0 1 1 0-5z"; label: @tr("Share"); clicked(x, y) => { root.action(5, x, y); } }
+        }
+        Rectangle { vertical-stretch: 0; height: 1px; background: Pal.border; }
+        if root.next.length > 0 : Text {
+            vertical-stretch: 0;
+            text: @tr("UP NEXT") + " \u{00b7} " + root.next.length;
+            font-size: 11px; font-family: Fonts.mono; color: Pal.text3;
+        }
+        if root.next.length > 0 : ListView {
+          vertical-stretch: 1;
+          min-height: 80px;
+          for r[i] in root.next : HorizontalLayout {
+            height: 36px;
+            spacing: 12px;
+            padding-right: 12px;
+            Text { width: 28px; text: i < 9 ? "0" + (i + 1) : "" + (i + 1); vertical-alignment: center; font-size: 11px; font-family: Fonts.mono; color: Pal.text3; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                Text { text: r.name; font-size: 13px; color: Pal.text; overflow: elide; }
+                Text { text: r.artist; font-size: 12px; color: Pal.text3; overflow: elide; }
+            }
+            Text { text: r.time; vertical-alignment: center; font-size: 11px; font-family: Fonts.mono; color: Pal.text3; }
+          }
+        }
+        if root.next.length == 0 : Rectangle { vertical-stretch: 1; }
+        // The native transport (as the pane it covers).
+        HorizontalLayout {
+            alignment: center;
+            vertical-stretch: 0;
+            spacing: 12px;
+            VerticalLayout { alignment: center; IconBtn { cmds: Icons.shuffle; stroked: true; icon: 18px; box: 36px; is-active: root.shuffle; clicked => { root.toggle-shuffle(); } } }
+            VerticalLayout { alignment: center; IconBtn { cmds: Icons.prev; stroked: true; fill-too: true; tint: Pal.text; icon: 21px; box: 42px; clicked => { root.prev(); } } }
+            Rectangle {
+                width: 54px; height: 54px; border-radius: 27px;
+                background: ipta.pressed ? Pal.accent.darker(0.15) : (ipta.has-hover ? Pal.accent.brighter(0.2) : Pal.accent);
+                animate background { duration: 150ms; }
+                ipta := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-play(); } }
+                Path {
+                    width: 23px; height: 23px;
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    viewbox-width: 24; viewbox-height: 24;
+                    fill: Pal.ink;
+                    commands: root.playing ? Icons.pause : Icons.play;
+                }
+            }
+            VerticalLayout { alignment: center; IconBtn { cmds: Icons.next; stroked: true; fill-too: true; tint: Pal.text; icon: 21px; box: 42px; clicked => { root.next-track(); } } }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 36px; height: 36px;
+                    IconBtn { cmds: Icons.repeat; stroked: true; icon: 18px; box: 36px; is-active: root.repeat-on; clicked => { root.cycle-repeat(); } }
+                    if root.repeat-one : Text { x: parent.width - self.width - 5px; y: 2px; text: "1"; font-size: 9px; font-weight: 700; font-family: Fonts.mono; color: Pal.text; }
+                }
+            }
+        }
+    }
+}
+
 component LocalView inherits Rectangle {
     in property <[LocalNode]> nodes;
+    // Under the tree: what the library holds ("231 tracks · 14 h 2 m").
+    in property <string> tree-foot;
     in property <[LocalRow]> rows;
     in property <string> kicker;
     in property <string> title;
@@ -2202,6 +2676,7 @@ component LocalView inherits Rectangle {
     callback node-click(int);
     callback node-menu(int, length, length);
     callback row-activate(int);
+    callback row-like(int);
     callback row-select(int, bool, bool);
     callback row-clear-sel();
     callback row-menu(int, length, length);
@@ -2209,6 +2684,11 @@ component LocalView inherits Rectangle {
     callback sort(int);
     callback find();
     callback rescan();
+    // Back / Forward through the views opened (kept across restarts).
+    in property <bool> can-back;
+    in property <bool> can-fwd;
+    callback nav-back();
+    callback nav-forward();
     // The filter box's text lives on the window (`local-filter-text`): this view is
     // rebuilt when Local mode or the mini player is reopened, and the box must still
     // show the filter that is on.
@@ -2230,6 +2710,11 @@ component LocalView inherits Rectangle {
     callback drag-end();
     // The now-playing view in the main area (from the player strip).
     in-out property <bool> now-open: false;
+    // Its clicks behave as the native pane's (MainWindow's `pane-click` /
+    // `pane-double-click`), and the cover grows with the window's `art-expand`.
+    callback pane-click();
+    callback pane-double-click();
+    in property <float> art-expand: 0;
     in property <string> now-album;
     in property <color> now-glow;
     // Library filters (the funnel in the tree header).
@@ -2426,6 +2911,18 @@ component LocalView inherits Rectangle {
                         menu(mx, my) => { root.node-menu(i, mx, my); }
                     }
                 }
+                if root.tree-foot != "" : Rectangle {
+                    height: 34px;
+                    Rectangle { y: 0; height: 1px; background: #1a1a1a; }
+                    HorizontalLayout {
+                        padding-left: 18px; padding-right: 14px; spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            Path { width: 13px; height: 13px; viewbox-width: 24; viewbox-height: 24; fill: transparent; stroke: Pal.faint; stroke-width: 1.6px; stroke-line-cap: round; commands: "M5 4v16M10 4v16M14.5 4.5l4.5 15"; }
+                        }
+                        Text { text: root.tree-foot; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; font-size: 10.5px; font-family: Fonts.mono; color: Pal.faint; }
+                    }
+                }
             }
             Rectangle { x: parent.width - 1px; width: 1px; background: #1a1a1a; }
         }
@@ -2436,6 +2933,11 @@ component LocalView inherits Rectangle {
                 if !root.now-open : HorizontalLayout {
                     padding-left: 20px; padding-right: 20px; padding-top: 14px; padding-bottom: 10px;
                     spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 2px;
+                        VerticalLayout { alignment: center; IconBtn { box: 28px; icon: 16px; cmds: Icons.back; stroked: true; stroke-w: 2px; opacity: root.can-back ? 1 : 0.3; clicked => { if (root.can-back) { root.nav-back(); } } } }
+                        VerticalLayout { alignment: center; IconBtn { box: 28px; icon: 16px; cmds: Icons.forward; stroked: true; stroke-w: 2px; opacity: root.can-fwd ? 1 : 0.3; clicked => { if (root.can-fwd) { root.nav-forward(); } } } }
+                    }
                     Text { text: root.title; vertical-alignment: center; font-size: 20px; font-weight: 700; overflow: elide; color: Pal.text; }
                     Text { text: root.stats; vertical-alignment: center; horizontal-stretch: 1; font-size: 11px; font-family: Fonts.mono; color: Pal.text3; overflow: elide; }
                 }
@@ -2497,6 +2999,7 @@ component LocalView inherits Rectangle {
                         t: r;
                         has-selection: root.has-selection;
                         activate => { root.row-activate(i); }
+                        like => { root.row-like(i); }
                         select(c, s) => { root.row-select(i, c, s); }
                         clear-sel => { root.row-clear-sel(); }
                         menu(mx, my) => { root.row-menu(i, mx, my); }
@@ -2537,18 +3040,23 @@ component LocalView inherits Rectangle {
                     glow-baked: root.glow-baked;
                     glow-geom(x, y, d) => { root.glow-x = x; root.glow-y = y; root.glow-d = d; }
                     bg-menu(x, y) => { root.bg-menu(x, y); }
+                    pane-click => { root.pane-click(); }
+                    pane-double-click => { root.pane-double-click(); }
+                    expand: root.art-expand;
                 }
                 }
                 // The player strip: time and volume · transport, centred on the window ·
                 // the track (click → now-playing view).
                 if !root.now-open : strip := Rectangle {
-                    height: 64px;
+                    // The native player's transport (sizes, spacing, the play button's
+                    // pressed shade) and its 130px volume bar.
+                    height: 76px;
                     // Narrow (the Queue drawer open beside it): the volume goes first,
                     // then the time, shuffle and repeat (the now-playing view keeps them
                     // all), and the track takes the room. Set from a change handler — the
                     // strip's contents are part of its own size request.
                     property <int> fit: 2;
-                    function refit() { self.fit = self.width >= 600px ? 2 : self.width >= 470px ? 1 : 0; }
+                    function refit() { self.fit = self.width >= 720px ? 2 : self.width >= 540px ? 1 : 0; }
                     init => { self.refit(); }
                     changed width => { self.refit(); }
                     Rectangle { y: 0; height: 1px; background: #1a1a1a; }
@@ -2562,7 +3070,7 @@ component LocalView inherits Rectangle {
                             vertical-alignment: center;
                             font-size: 11px; font-family: Fonts.mono; color: Pal.text3;
                         }
-                        if strip.fit >= 2 : VerticalLayout { alignment: center; LocalVolume { width: 76px; value: root.volume; scrubbed(v) => { root.set-volume(v); } } }
+                        if strip.fit >= 2 : VerticalLayout { alignment: center; LocalVolume { width: 130px; value: root.volume; scrubbed(v) => { root.set-volume(v); } } }
                     }
                     // The transport, centred on the window (the library tree beside this
                     // panel would otherwise push it right), kept clear of both sides.
@@ -2572,17 +3080,18 @@ component LocalView inherits Rectangle {
                         x: max(self.left-min, min(self.centred, strip.width - 16px - 160px - self.preferred-width));
                         y: 3px; height: parent.height - 3px;
                         width: self.preferred-width;
-                        spacing: 10px;
-                            if strip.fit >= 1 : VerticalLayout { alignment: center; IconBtn { cmds: Icons.shuffle; stroked: true; icon: 16px; box: 32px; is-active: root.shuffle; clicked => { root.toggle-shuffle(); } } }
-                            VerticalLayout { alignment: center; IconBtn { cmds: Icons.prev; stroked: true; fill-too: true; tint: Pal.text; icon: 18px; box: 34px; clicked => { root.prev(); } } }
+                        spacing: 12px;
+                            if strip.fit >= 1 : VerticalLayout { alignment: center; IconBtn { cmds: Icons.shuffle; stroked: true; icon: 18px; box: 36px; is-active: root.shuffle; clicked => { root.toggle-shuffle(); } } }
+                            VerticalLayout { alignment: center; IconBtn { cmds: Icons.prev; stroked: true; fill-too: true; tint: Pal.text; icon: 21px; box: 42px; clicked => { root.prev(); } } }
                             VerticalLayout {
                                 alignment: center;
                                 Rectangle {
-                                    width: 38px; height: 38px; border-radius: 19px;
-                                    background: plta.has-hover ? Pal.accent.brighter(0.2) : Pal.accent;
+                                    width: 54px; height: 54px; border-radius: 27px;
+                                    background: plta.pressed ? Pal.accent.darker(0.15) : (plta.has-hover ? Pal.accent.brighter(0.2) : Pal.accent);
+                                    animate background { duration: 150ms; }
                                     plta := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-play(); } }
                                     Path {
-                                        width: 16px; height: 16px;
+                                        width: 23px; height: 23px;
                                         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
                                         viewbox-width: 24; viewbox-height: 24;
                                         fill: Pal.ink;
@@ -2590,13 +3099,13 @@ component LocalView inherits Rectangle {
                                     }
                                 }
                             }
-                            VerticalLayout { alignment: center; IconBtn { cmds: Icons.next; stroked: true; fill-too: true; tint: Pal.text; icon: 18px; box: 34px; clicked => { root.next(); } } }
+                            VerticalLayout { alignment: center; IconBtn { cmds: Icons.next; stroked: true; fill-too: true; tint: Pal.text; icon: 21px; box: 42px; clicked => { root.next(); } } }
                             if strip.fit >= 1 : VerticalLayout {
                                 alignment: center;
                                 Rectangle {
-                                    width: 32px; height: 32px;
-                                    IconBtn { cmds: Icons.repeat; stroked: true; icon: 16px; box: 32px; is-active: root.repeat != 0; clicked => { root.cycle-repeat(); } }
-                                    if root.repeat == 2 : Text { text: "1"; x: 22px; y: 3px; font-size: 9px; font-family: Fonts.mono; color: Pal.text; }
+                                    width: 36px; height: 36px;
+                                    IconBtn { cmds: Icons.repeat; stroked: true; icon: 18px; box: 36px; is-active: root.repeat != 0; clicked => { root.cycle-repeat(); } }
+                                    if root.repeat == 2 : Text { x: parent.width - self.width - 5px; y: 2px; text: "1"; font-size: 9px; font-weight: 700; font-family: Fonts.mono; color: Pal.text; }
                                 }
                             }
                     }
@@ -2612,7 +3121,7 @@ component LocalView inherits Rectangle {
                             VerticalLayout {
                                 alignment: center;
                                 Rectangle {
-                                    width: 44px; height: 44px; border-radius: 8px; clip: true;
+                                    width: 52px; height: 52px; border-radius: 8px; clip: true;
                                     background: Pal.surface2;
                                     Image { width: 100%; height: 100%; source: root.now-cover; image-fit: cover; }
                                 }
@@ -2884,6 +3393,29 @@ export component MainWindow inherits Window {
     // album hit stays INSIDE the search tab instead of hijacking the library list.
     in property <bool> search-drilled: false;
     in property <string> search-drill-title: "";
+    // The artist page's extras (librespot metadata via the engine): "Fans also like"
+    // and the artist's portrait beside the title. Empty on other drill-ins.
+    in-out property <[ArtistChip]> artist-related: [];
+    in-out property <string> artist-portrait-url: "";
+    in-out property <image> artist-portrait;
+    callback open-related-artist(int);
+    // The now-playing info page (InfoPage).
+    in-out property <bool> info-open: false;
+    in property <[InfoRow]> info-rows: [];
+    in property <[ArtistChip]> info-related: [];
+    in property <[SideRow]> info-next: [];
+    in property <string> info-album-line: "";
+    // Another song than the one playing (a list's "Song info"): its own title, artist
+    // and cover; otherwise the page shows the playing song.
+    in property <bool> info-other: false;
+    in property <string> info-title: "";
+    in property <string> info-artist: "";
+    in property <image> info-art;
+    in property <string> info-art-url: "";
+    callback info-opened(bool);
+    // An info-page action chip (see `InfoPage.action`), on the song it shows.
+    callback info-action(int);
+    callback info-open-related(int);
     in-out property <[Trk]> search-tracks: [];
     in-out property <bool> search-tracks-more: false;
     // More playlist hits available. The original pages search results only under the
@@ -2938,7 +3470,8 @@ export component MainWindow inherits Window {
     in property <string> bp-genre-label: "Overall";
     in property <int> bp-genre-idx: 0;
     in-out property <bool> bp-genre-open: false;
-    in property <string> bp-kind: "tracks";      // tracks | hype | releases
+    in property <string> bp-kind: "tracks";      // tracks | hype
+    in property <bool> bp-hype-ok: true;          // the picked genre has a Hype 100
     in-out property <[BpItem]> bp-rows: [];
     in property <string> bp-status: @tr("Select a genre to load a Beatport chart");
 
@@ -3171,13 +3704,15 @@ export component MainWindow inherits Window {
     callback bp-select-genre(int);
     callback bp-set-mode(string);
     callback bp-play(int);
-    callback bp-open-external();     // open the current chart in the default browser
     callback open-settings();
     callback close-settings();
     callback settings-refresh-devices();
     callback settings-select-device(int);
     callback set-poll-rate(int);     // poll interval in ms
     callback restart-engine();       // relaunch the bundled playback engine
+    // Settings › sound quality: "low" 96, "normal" 160 (the default), "high" 320 kbps.
+    in-out property <string> stream-quality: "normal";
+    callback set-stream-quality(string);
     // Set when the player's own Spotify sign-in can't play (a Free account) or is not
     // the account Lightify uses; empty when all is well.
     in property <string> engine-account-problem;
@@ -3210,7 +3745,10 @@ export component MainWindow inherits Window {
     in property <[LocalNode]> local-nodes: [];
     in property <[LocalRow]> local-rows: [];
     in property <string> local-kicker: "// local";
+    in property <string> local-tree-foot: "";
     in property <string> local-title: "";
+    in property <bool> local-can-back: false;
+    in property <bool> local-can-fwd: false;
     in property <string> local-stats: "";
     in property <string> local-empty: "";
     in property <int> local-sort-col: -1;
@@ -3309,11 +3847,14 @@ export component MainWindow inherits Window {
     callback local-queue-clear();
     callback local-node-click(int);
     callback local-row-activate(int);
+    callback local-row-like(int);
     callback local-row-select(int, bool, bool);
     callback local-row-clear-sel();
     callback local-sort(int);
     callback local-find();
     callback local-rescan();
+    callback local-nav-back();
+    callback local-nav-forward();
     in-out property <string> local-filter-text;
     callback local-filter-edited(string);
     callback local-toggle-play();
@@ -3377,6 +3918,44 @@ export component MainWindow inherits Window {
     callback bp-select-all();          // #btn-bp-select-all
     callback bp-create-playlist();     // #btn-bp-create
     callback sidebar-create-playlist();// #btn-sidebar-create-pl
+    // Songs carried onto a library row: from a QUEUE/RECENT row (kind 4) or the
+    // now-playing cover (kind 6). Window coordinates; `sp-drop-row` is the library row
+    // under the pointer (-1 none). The drop runs `drop-on-playlist(kind, index, row)`.
+    in-out property <bool> sp-carry: false;
+    in-out property <int> sp-carry-kind: 0;
+    in-out property <int> sp-carry-index: 0;
+    in-out property <string> sp-carry-label;
+    in-out property <length> sp-carry-x;
+    in-out property <length> sp-carry-y;
+    in-out property <int> sp-drop-row: -1;
+    callback drop-on-playlist(int, int, int);
+    // The library toolbar's "+": a new, empty Spotify playlist.
+    callback new-playlist();
+    // A carry starts: the library list must be on screen to drop on, so a collapsed
+    // panel opens for it (and closes again after), and the Library tab shows.
+    property <bool> sp-carry-opened: false;
+    function sp-carry-start(kind: int, index: int, label: string) {
+        root.sp-carry-kind = kind;
+        root.sp-carry-index = index;
+        root.sp-carry-label = label;
+        root.sp-drop-row = -1;
+        root.sp-carry = true;
+        if (root.left-collapsed) {
+            root.sp-carry-opened = true;
+            root.left-collapsed = false;
+        }
+    }
+    function sp-carry-finish() {
+        if (root.sp-carry && root.sp-drop-row >= 0) {
+            root.drop-on-playlist(root.sp-carry-kind, root.sp-carry-index, root.sp-drop-row);
+        }
+        root.sp-carry = false;
+        root.sp-drop-row = -1;
+        if (root.sp-carry-opened) {
+            root.sp-carry-opened = false;
+            root.left-collapsed = true;
+        }
+    }
     callback clear-selection();
     callback load-more-tracks();   // near the bottom of the drilled track list
     callback search-back();              // `#btn-search-back` ("\u{2190} Results")
@@ -3741,10 +4320,18 @@ export component MainWindow inherits Window {
                         dir: root.lib-sort-dir;
                         recent-clicked => { root.sort-recent(); }
                         alpha-clicked => { root.sort-alpha(); }
+                        new-clicked => { root.new-playlist(); }
                     }
                     if root.tab == 0 && !root.drilled : ListView {
                         vertical-stretch: 1;
                         for pl[i] in root.playlists : ListRow {
+                            drop-hot: root.sp-carry
+                                && root.sp-carry-x >= self.win-x && root.sp-carry-x < self.win-x + self.width
+                                && root.sp-carry-y >= self.win-y && root.sp-carry-y < self.win-y + self.height;
+                            changed drop-hot => {
+                                if (self.drop-hot) { root.sp-drop-row = i; }
+                                else if (root.sp-drop-row == i) { root.sp-drop-row = -1; }
+                            }
                             art: root.playlist-art[i];
                             name: pl.name;
                             sub: pl.sub;
@@ -3892,6 +4479,9 @@ export component MainWindow inherits Window {
                                     border-width: 1px;
                                     border-color: si.has-focus ? Pal.border-strong : Pal.border-hi;
                                     background: Pal.card;
+                                    // A pasted link is longer than the box: it scrolls inside
+                                    // it instead of running out past the panel's edge.
+                                    clip: true;
                                     Path {
                                         x: 12px; y: (parent.height - self.height) / 2;
                                         width: 16px; height: 16px;
@@ -3903,6 +4493,8 @@ export component MainWindow inherits Window {
                                         padding-left: 38px;
                                         padding-right: 12px;
                                         si := TextInput {
+                                            min-width: 0px;
+                                            horizontal-stretch: 1;
                                             vertical-alignment: center;
                                             color: Pal.text;
                                             font-size: 13.5px;
@@ -3977,6 +4569,17 @@ export component MainWindow inherits Window {
                                         clicked => { root.search-back(); }
                                     }
                                 }
+                                if root.artist-portrait.width > 0 : VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    Rectangle {
+                                        width: 28px; height: 28px;
+                                        border-radius: 14px;
+                                        clip: true;
+                                        background: Pal.surface2;
+                                        Image { source: root.artist-portrait; width: parent.width; height: parent.height; image-fit: cover; }
+                                    }
+                                }
                                 VerticalLayout {
                                     alignment: center;
                                     horizontal-stretch: 1;
@@ -3984,6 +4587,86 @@ export component MainWindow inherits Window {
                                         text: root.search-drill-title;
                                         color: Pal.text; font-size: 15px; font-weight: 700;
                                         overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                        // "Fans also like": a row of portraits, paged with the arrows;
+                        // a click opens that artist's page.
+                        if root.search-drilled && root.artist-related.length > 0 : fal := Rectangle {
+                            height: 112px;
+                            property <int> per: max(1, floor((self.width - 22px) / 68px));
+                            property <int> first: 0;
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 8px;
+                                padding-bottom: 6px;
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    height: 26px;
+                                    spacing: 2px;
+                                    Text {
+                                        text: @tr("Fans also like");
+                                        color: Pal.text2; font-size: 12px; font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    IconBtn {
+                                        cmds: Icons.back; stroked: true; icon: 14px; box: 24px;
+                                        tint: fal.first > 0 ? Pal.text3 : Pal.faint;
+                                        clicked => { fal.first = max(0, fal.first - fal.per); }
+                                    }
+                                    IconBtn {
+                                        cmds: "M9.5 6l6 6-6 6"; stroked: true; icon: 14px; box: 24px;
+                                        tint: fal.first + fal.per < root.artist-related.length ? Pal.text3 : Pal.faint;
+                                        clicked => {
+                                            if (fal.first + fal.per < root.artist-related.length) {
+                                                fal.first = fal.first + fal.per;
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    clip: true;
+                                    vertical-stretch: 1;
+                                    for a[i] in root.artist-related : Rectangle {
+                                        x: (i - fal.first) * 68px;
+                                        y: 0;
+                                        width: 64px;
+                                        height: parent.height;
+                                        animate x { duration: 180ms; easing: ease-out; }
+                                        border-radius: 8px;
+                                        background: fanta.has-hover ? Pal.surface : transparent;
+                                        fanta := TouchArea { clicked => { root.open-related-artist(i); } }
+                                        Rectangle {
+                                            x: (parent.width - 46px) / 2;
+                                            y: 4px;
+                                            width: 46px; height: 46px;
+                                            border-radius: 23px;
+                                            clip: true;
+                                            background: Pal.surface2;
+                                            if a.art.width > 0 : Image { source: a.art; width: parent.width; height: parent.height; image-fit: cover; }
+                                            if a.art.width == 0 : Path {
+                                                width: 18px; height: 18px;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                viewbox-width: 24; viewbox-height: 24;
+                                                fill: Pal.faint;
+                                                commands: "M12 12a4 4 0 100-8 4 4 0 000 8zm0 2c-4 0-8 2-8 5v1h16v-1c0-3-4-5-8-5z";
+                                            }
+                                        }
+                                        Text {
+                                            x: 2px; y: 54px;
+                                            width: parent.width - 4px;
+                                            height: parent.height - 56px;
+                                            text: a.name;
+                                            color: fanta.has-hover ? Pal.text : Pal.text2;
+                                            font-size: 10.5px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: top;
+                                            wrap: word-wrap;
+                                            overflow: elide;
+                                        }
                                     }
                                 }
                             }
@@ -4132,6 +4815,8 @@ export component MainWindow inherits Window {
                                 art: root.search-art[i];
                                 selectable: r.kind == "track";
                                 selected: r.selected;
+                                active: r.active;
+                                playing: r.playing;
                                 clicked => { root.open-search(i); }
                                 menu(mx, my) => {
                                     root.ctx-x = mx;
@@ -4188,17 +4873,13 @@ export component MainWindow inherits Window {
                                     active: root.bp-kind == "tracks";
                                     clicked => { root.bp-set-mode("tracks"); }
                                 }
-                                BpModeIconBtn {
+                                // Only genres with a Hype 100 offer it; release charts have
+                                // no source since Beatport's own data is blocked (2026-11).
+                                if root.bp-hype-ok : BpModeIconBtn {
                                     horizontal-stretch: 1;
                                     icon: @image-url("icons/beatport-hype.png");
                                     active: root.bp-kind == "hype";
                                     clicked => { root.bp-set-mode("hype"); }
-                                }
-                                BpModeIconBtn {
-                                    horizontal-stretch: 1;
-                                    icon: @image-url("icons/beatport-releases.png");
-                                    active: root.bp-kind == "releases";
-                                    clicked => { root.bp-set-mode("releases"); }
                                 }
                             }
                         }
@@ -4260,6 +4941,8 @@ export component MainWindow inherits Window {
                                 title: r.title;
                                 sub: r.sub;
                                 selected: r.selected;
+                                active: r.active;
+                                playing: r.playing;
                                 clicked => { root.bp-play(i); }
                                 menu(mx, my) => {
                                     root.ctx-x = mx;
@@ -4295,7 +4978,8 @@ export component MainWindow inherits Window {
                         if !root.bp-genre-open && root.bp-rows.length == 0 : Rectangle {
                             vertical-stretch: 1;
                         }
-                        // Status line (loading / count / errors) + open-in-browser fallback.
+                        // Status line (loading / count / errors). No open-in-browser
+                        // button: nothing here opens a window (owner, 2026-11-23).
                         Rectangle {
                             height: 34px;
                             Rectangle { y: 0; height: 1px; background: Pal.border; }
@@ -4305,28 +4989,6 @@ export component MainWindow inherits Window {
                                     alignment: center;
                                     horizontal-stretch: 1;
                                     Text { text: root.bp-status; color: Pal.text3; font-size: TypeScale.caption; overflow: elide; wrap: word-wrap; }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Rectangle {
-                                        height: 22px;
-                                        border-radius: 4px;
-                                        border-width: 1px;
-                                        border-color: Pal.border;
-                                        background: obta.has-hover ? Pal.surface : transparent;
-                                        obta := TouchArea { clicked => { root.bp-open-external(); } }
-                                        HorizontalLayout {
-                                            padding-left: 8px; padding-right: 8px;
-                                            Text {
-                                                text: @tr("OPEN \u{2197}");
-                                                vertical-alignment: center;
-                                                color: obta.has-hover ? Pal.text : Pal.text2;
-                                                font-size: TypeScale.micro;
-                                                font-weight: 700;
-                                                letter-spacing: 0.4px;
-                                            }
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -4549,14 +5211,33 @@ export component MainWindow inherits Window {
                             // `showCurrentTrackContextMenu` is bound to the album art
                             // AND the track info in the original; both open the same menu.
                             artta := TouchArea {
+                                property <bool> carrying: false;
                                 mouse-cursor: pointer;
-                                clicked => { root.pane-click(); }
+                                clicked => { if (!self.carrying) { root.pane-click(); } self.carrying = false; }
                                 double-clicked => { root.pane-double-click(); }
                                 pointer-event(e) => {
                                     if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
                                         root.ctx-x = artta.absolute-position.x + artta.mouse-x;
                                         root.ctx-y = artta.absolute-position.y + artta.mouse-y;
                                         root.open-context(6, 0);
+                                    }
+                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                        self.carrying = false;
+                                    }
+                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.sp-carry) {
+                                        root.sp-carry-finish();
+                                    }
+                                }
+                                // Drag the cover onto a playlist in the library to add the song.
+                                moved => {
+                                    if (self.pressed && !root.sp-carry && root.track-name != "\u{2014}" && root.tab == 0 && !root.drilled
+                                        && (abs(self.mouse-x - self.pressed-x) > 12px || abs(self.mouse-y - self.pressed-y) > 12px)) {
+                                        self.carrying = true;
+                                        root.sp-carry-start(6, 0, root.track-name);
+                                    }
+                                    if (root.sp-carry) {
+                                        root.sp-carry-x = self.absolute-position.x + self.mouse-x;
+                                        root.sp-carry-y = self.absolute-position.y + self.mouse-y;
                                     }
                                 }
                             }
@@ -4610,8 +5291,30 @@ export component MainWindow inherits Window {
                             // Idle ("—" + "Nothing playing" from the host) reads as a title and a
                             // hint instead of a lone dash (UI-PLAN A7).
                             property <bool> idle: root.track-name == "\u{2014}" && root.track-artist == @tr("Nothing playing");
-                            Text { text: parent.idle ? @tr("Nothing playing") : root.track-name; color: parent.idle ? Pal.text2 : Pal.text; font-size: 19px + 9px * npane.k; font-weight: 700; letter-spacing: -0.3px; horizontal-alignment: center; overflow: elide; }
-                            Text { text: parent.idle ? @tr("Pick a playlist or a song to start") : root.track-artist; color: parent.idle ? Pal.text3 : Pal.text2; font-size: 13px + 2px * npane.k; horizontal-alignment: center; overflow: elide; }
+                            // The title opens the info page (not while idle).
+                            Rectangle {
+                                height: ttl.preferred-height;
+                                ttl := Text { width: parent.width; text: root.track-name == "\u{2014}" && root.track-artist == @tr("Nothing playing") ? @tr("Nothing playing") : root.track-name; color: root.track-name == "\u{2014}" && root.track-artist == @tr("Nothing playing") ? Pal.text2 : (ttlta.has-hover ? #ffffff : Pal.text); font-size: 19px + 9px * npane.k; font-weight: 700; letter-spacing: -0.3px; horizontal-alignment: center; overflow: elide; }
+                                ttlta := TouchArea {
+                                    property <bool> idle: root.track-name == "\u{2014}" && root.track-artist == @tr("Nothing playing");
+                                    x: max(0px, (parent.width - min(parent.width, ttl.preferred-width)) / 2);
+                                    width: min(parent.width, ttl.preferred-width);
+                                    mouse-cursor: self.idle ? default : pointer;
+                                    clicked => { if (!self.idle) { root.info-open = true; root.info-opened(true); } }
+                                }
+                            }
+                            // The artist line opens the info page too.
+                            Rectangle {
+                                height: art-line.preferred-height;
+                                art-line := Text { width: parent.width; text: root.track-name == "\u{2014}" && root.track-artist == @tr("Nothing playing") ? @tr("Pick a playlist or a song to start") : root.track-artist; color: root.track-name == "\u{2014}" && root.track-artist == @tr("Nothing playing") ? Pal.text3 : (artlta.has-hover ? Pal.text : Pal.text2); font-size: 13px + 2px * npane.k; horizontal-alignment: center; overflow: elide; }
+                                artlta := TouchArea {
+                                    property <bool> idle: root.track-name == "\u{2014}" && root.track-artist == @tr("Nothing playing");
+                                    x: max(0px, (parent.width - min(parent.width, art-line.preferred-width)) / 2);
+                                    width: min(parent.width, art-line.preferred-width);
+                                    mouse-cursor: self.idle ? default : pointer;
+                                    clicked => { if (!self.idle) { root.info-open = true; root.info-opened(true); } }
+                                }
+                            }
                         }
                     }
 
@@ -4757,6 +5460,32 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                if root.info-open : InfoPage {
+                    width: parent.width;
+                    height: parent.height;
+                    title: root.info-other ? root.info-title : root.track-name;
+                    artist: root.info-other ? root.info-artist : root.track-artist;
+                    album-line: root.info-album-line;
+                    art: root.info-other ? root.info-art : root.album-art;
+                    rows: root.info-rows;
+                    related: root.info-related;
+                    next: root.info-next;
+                    playing: root.playing;
+                    shuffle: root.shuffle-on;
+                    repeat-on: root.repeat-mode != "off";
+                    repeat-one: root.repeat-mode == "track";
+                    close => { root.info-open = false; root.info-opened(false); }
+                    open-related(i) => { root.info-open-related(i); }
+                    glow: root.glow;
+                    can-like: !root.info-other && root.track-name != "\u{2014}";
+                    liked: root.liked-current;
+                    action(i, x, y) => { root.ctx-x = x; root.ctx-y = y; root.info-action(i); }
+                    toggle-play => { root.toggle-play(); }
+                    prev => { root.prev-clicked(); }
+                    next-track => { root.next-clicked(); }
+                    toggle-shuffle => { root.toggle-shuffle(); }
+                    cycle-repeat => { root.cycle-repeat(); }
+                }
             }
 
                     }
@@ -4766,7 +5495,10 @@ export component MainWindow inherits Window {
                     nodes: root.local-nodes;
                     rows: root.local-rows;
                     kicker: root.local-kicker;
+                    tree-foot: root.local-tree-foot;
                     title: root.local-title;
+                    can-back: root.local-can-back;
+                    can-fwd: root.local-can-fwd;
                     stats: root.local-stats;
                     empty: root.local-empty;
                     sort-col: root.local-sort-col;
@@ -4796,6 +5528,9 @@ export component MainWindow inherits Window {
                     now-glow: root.local-now-glow;
                     win-w: root.width;
                     collapsed <=> root.left-collapsed;
+                    pane-click => { root.pane-click(); }
+                    pane-double-click => { root.pane-double-click(); }
+                    art-expand: root.art-expand;
                     glow-x <=> root.local-glow-x;
                     glow-y <=> root.local-glow-y;
                     glow-d <=> root.local-glow-d;
@@ -4827,6 +5562,7 @@ export component MainWindow inherits Window {
                     node-click(i) => { root.local-node-click(i); }
                     node-menu(i, mx, my) => { root.ctx-x = mx; root.ctx-y = my; root.open-context(9, i); }
                     row-activate(i) => { root.local-row-activate(i); }
+                    row-like(i) => { root.local-row-like(i); }
                     row-select(i, c, sh) => { root.local-row-select(i, c, sh); }
                     row-clear-sel => { root.local-row-clear-sel(); }
                     row-menu(i, mx, my) => { root.ctx-x = mx; root.ctx-y = my; root.open-context(8, i); }
@@ -4834,6 +5570,8 @@ export component MainWindow inherits Window {
                     sort(c) => { root.local-sort(c); }
                     find => { root.local-find(); }
                     rescan => { root.local-rescan(); }
+                    nav-back => { root.local-nav-back(); }
+                    nav-forward => { root.local-nav-forward(); }
                     filter-edited(t) => { root.local-filter-edited(t); }
                     toggle-play => { root.local-toggle-play(); }
                     prev => { root.local-prev(); }
@@ -5093,6 +5831,10 @@ export component MainWindow inherits Window {
                                 selectable: drawer.shown != 3 && r.pending == 0;
                                 selected: r.selected;
                                 removable: drawer.shown == 1 && r.pending == 0;
+                                carryable: (drawer.shown == 1 || drawer.shown == 2) && r.pending == 0 && root.tab == 0 && !root.drilled;
+                                carry-begin => { root.sp-carry-start(4, i, r.selected && root.sel-count > 1 ? @tr("{} songs", root.sel-count) : r.name); }
+                                carry-move(x, y) => { root.sp-carry-x = x; root.sp-carry-y = y; }
+                                carry-end => { root.sp-carry-finish(); }
                                 clicked => { if (r.pending == 0) { root.sidebar-play(i); } }
                                 menu(mx, my) => {
                                     if (drawer.shown != 3 && r.pending == 0) {
@@ -5532,6 +6274,24 @@ export component MainWindow inherits Window {
                                 Text {
                                     text: @tr("Lightify decodes audio itself and registers as a Spotify Connect device \u{2014} the Spotify app is never required.");
                                     color: Pal.text2; font-size: 12.5px; wrap: word-wrap;
+                                }
+                                // Sound quality (owner, 2026-12-13): the engine restarts to apply it.
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: @tr("Sound quality"); color: Pal.text; font-size: 13.5px; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; }
+                                    SegTrack {
+                                        height: 28px;
+                                        HorizontalLayout {
+                                            padding: 1px; spacing: 1px;
+                                            SegBtn { h: 26px; label: @tr("Low"); note: "96"; active: root.stream-quality == "low"; clicked => { root.set-stream-quality("low"); } }
+                                            SegBtn { h: 26px; label: @tr("Normal"); note: "160"; active: root.stream-quality == "normal"; clicked => { root.set-stream-quality("normal"); } }
+                                            SegBtn { h: 26px; label: @tr("High"); note: "320"; active: root.stream-quality == "high"; clicked => { root.set-stream-quality("high"); } }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: @tr("kbps, Ogg Vorbis. 320 is the most Spotify sends to Lightify. Changing it restarts the engine.");
+                                    color: Pal.text3; font-size: 12px; wrap: word-wrap;
                                 }
                             }
 
@@ -5993,6 +6753,25 @@ export component MainWindow inherits Window {
 
     // ═══ Right-click menu (`.ctx-menu` / `.ctx-menu-item`) ═══
     // The width comes from the host (`menu_width`), sized to the longest label.
+    if root.sp-carry : Rectangle {
+        x: root.sp-carry-x + 14px;
+        y: root.sp-carry-y + 10px;
+        height: 30px;
+        width: spchip.preferred-width + 40px;
+        border-radius: 15px;
+        background: root.sp-drop-row >= 0 ? Pal.accent : Pal.surface2;
+        border-width: 1px;
+        border-color: root.sp-drop-row >= 0 ? Pal.accent : Pal.border-hi;
+        HorizontalLayout {
+            padding-left: 10px; padding-right: 12px; spacing: 8px;
+            VerticalLayout { alignment: center; Path { width: 14px; height: 14px; viewbox-width: 24; viewbox-height: 24; fill: transparent; stroke: root.sp-drop-row >= 0 ? Pal.ink : Pal.text; stroke-width: 2px; stroke-line-cap: round; commands: Icons.note; } }
+            spchip := Text {
+                text: root.sp-drop-row >= 0 ? @tr("Add \u{201c}{}\u{201d}", root.sp-carry-label) : root.sp-carry-label;
+                vertical-alignment: center; font-size: 12.5px; font-weight: 700;
+                color: root.sp-drop-row >= 0 ? Pal.ink : Pal.text;
+            }
+        }
+    }
     if root.ctx-open : Rectangle {
         width: 100%;
         height: 100%;

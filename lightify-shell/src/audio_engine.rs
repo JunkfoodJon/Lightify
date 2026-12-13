@@ -32,7 +32,33 @@ use librespot_core::session::Session;
 use librespot_metadata::audio::item::UniqueFields;
 use librespot_oauth::OAuthClientBuilder;
 use librespot_playback::audio_backend::{Sink, SinkResult};
-use librespot_playback::config::PlayerConfig;
+use librespot_playback::config::{Bitrate, PlayerConfig};
+
+/// Settings › sound quality (owner, 2026-12-13), kept beside the engine's cache: "low"
+/// 96 kbps, "normal" 160 (what Lightify always streamed: librespot's default), "high"
+/// 320 — the most librespot fetches (Ogg Vorbis). Read each time the engine starts.
+const QUALITY_FILE: &str = "stream_quality.txt";
+
+pub fn stream_quality(dir: &std::path::Path) -> &'static str {
+    match std::fs::read_to_string(dir.join(QUALITY_FILE)).unwrap_or_default().trim() {
+        "low" => "low",
+        "high" => "high",
+        _ => "normal",
+    }
+}
+
+pub fn set_stream_quality(dir: &std::path::Path, key: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(QUALITY_FILE), key)
+}
+
+fn bitrate_for(key: &str) -> Bitrate {
+    match key {
+        "low" => Bitrate::Bitrate96,
+        "high" => Bitrate::Bitrate320,
+        _ => Bitrate::Bitrate160,
+    }
+}
 use librespot_playback::convert::Converter;
 use librespot_playback::decoder::AudioPacket;
 use librespot_playback::mixer::{self, MixerConfig};
@@ -80,6 +106,17 @@ pub enum Cmd {
     #[serde(rename = "station")] Station { context_uri: String },
     /// `raw`: resolve `context_uri` as given rather than as a seed's station (the
     /// `--probe-station <context uri>` diagnostic).
+    /// The artist page's extras: related artists ("Fans also like"), top tracks and a
+    /// portrait, from librespot's metadata (`artist_info`). Answered as
+    /// `Event::ArtistInfo` with `seq` echoed back.
+    #[serde(rename = "artistinfo")] ArtistInfo { artist_id: String, #[serde(default)] seq: u64 },
+    /// The details of `uris` (name, artists, album, cover) from librespot's metadata,
+    /// for a list the shell only has uris of (a station). Answered as
+    /// `Event::TrackMeta` with `seq` echoed back.
+    #[serde(rename = "trackmeta")] TrackMeta { uris: Vec<String>, #[serde(default)] seq: u64 },
+    /// A song's album details (position, release date, label) for the info page.
+    /// Answered as `Event::TrackInfo` with `seq` echoed back.
+    #[serde(rename = "trackinfo")] TrackInfo { uri: String, #[serde(default)] seq: u64 },
     #[serde(rename = "stationtracks")] StationTracks { context_uri: String, #[serde(default)] seq: u64, #[serde(default)] raw: bool },
     /// Fetch `context_uri` ahead of a likely `loadcontext` (the list the user just
     /// opened), so the click that follows doesn't wait for it.
@@ -801,7 +838,10 @@ async fn run(
     // Periodic position reporting — without this librespot never emits
     // PositionChanged, so the UI's progress bar can only update from the 3s
     // Spotify poll or a one-shot Track event.
+    let quality = stream_quality(&cache_dir);
+    log.line(&format!("stream quality={quality}"));
     let player_config = PlayerConfig {
+        bitrate: bitrate_for(quality),
         position_update_interval: Some(std::time::Duration::from_millis(500)),
         ..PlayerConfig::default()
     };
@@ -1121,6 +1161,330 @@ async fn run(
     }
 }
 
+/// Merge a run of `appendtracks` for the same list into one append.
+///
+/// A Beatport chart whose matches are cached sends its batches within a millisecond
+/// (23 appends in one run in the 2026-12-05 log), and every append is its own Connect
+/// state update: Spotify answered the burst with 429 "Resource has been exhausted".
+/// Only appends already waiting are merged, so nothing is delayed; the first other
+/// command read is handed back to run next, in order.
+fn coalesce_appends(first: Cmd, rx: &std::sync::mpsc::Receiver<Cmd>) -> (Cmd, Option<Cmd>) {
+    let Cmd::AppendTracks { anchor, mut uris } = first else {
+        return (first, None);
+    };
+    loop {
+        match rx.try_recv() {
+            Ok(Cmd::AppendTracks { anchor: a, uris: more }) if a == anchor => uris.extend(more),
+            Ok(other) => return (Cmd::AppendTracks { anchor, uris }, Some(other)),
+            Err(_) => return (Cmd::AppendTracks { anchor, uris }, None),
+        }
+    }
+}
+
+/// One related artist from Spotify's own artist metadata ("Fans also like").
+#[derive(Debug, Clone, Default)]
+pub struct RelatedArtist {
+    pub id: String,
+    pub name: String,
+    /// An `i.scdn.co` portrait, empty when the metadata carries none.
+    pub image: String,
+}
+
+/// What the artist metadata adds to the artist page: who fans also like, the
+/// artist's own top tracks (the Web API's `top-tracks` 403s for this client id) and
+/// a portrait for the header.
+#[derive(Debug, Clone, Default)]
+pub struct ArtistInfo {
+    pub related: Vec<RelatedArtist>,
+    pub top_tracks: Vec<String>,
+    pub portrait: String,
+    /// `top_tracks` with their details, for the page's list.
+    pub top: Vec<lightify_core::Track>,
+}
+
+/// A song's place on its album and the album's release, for the info page. Empty
+/// strings and zeros are what librespot didn't have.
+#[derive(Debug, Clone, Default)]
+pub struct TrackDetails {
+    pub number: i32,
+    pub disc: i32,
+    /// Discs on the album, and songs on it in all.
+    pub discs: usize,
+    pub album_tracks: usize,
+    /// "1 Sep 2017", or the year alone when only the year is known (1 January).
+    pub released: String,
+    pub label: String,
+}
+
+/// `TrackDetails` for one song uri.
+pub async fn track_details(session: &Session, uri: &str) -> Option<TrackDetails> {
+    use librespot_metadata::Metadata;
+    let id = librespot_core::SpotifyUri::from_uri(uri).ok()?;
+    let t = librespot_metadata::Track::get(session, &id).await.ok()?;
+    let mut d = TrackDetails { number: t.number, disc: t.disc_number, ..Default::default() };
+    if let Ok(album) = librespot_metadata::Album::get(session, &t.album.id).await {
+        d.label = album.label.trim().to_string();
+        d.discs = album.discs.len();
+        d.album_tracks = album.discs.iter().map(|x| x.tracks.len()).sum();
+        let date = album.date.as_utc();
+        if date.year() > 1900 {
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let m = u8::from(date.month()) as usize;
+            d.released = if m == 1 && date.day() == 1 {
+                date.year().to_string()
+            } else {
+                format!("{} {} {}", date.day(), MONTHS[(m.max(1) - 1).min(11)], date.year())
+            };
+        }
+    }
+    Some(d)
+}
+
+/// `--probe-trackinfo <uri>`: the info page's album details, read live.
+pub fn probe_trackinfo(uri: &str) {
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => return println!("runtime: {e}\nFAIL"),
+    };
+    rt.block_on(async {
+        let session = match bare_session().await {
+            Ok(s) => s,
+            Err(e) => return println!("{e}\nFAIL"),
+        };
+        match track_details(&session, uri).await {
+            Some(d) => {
+                println!("{d:?}");
+                println!("{}", if d.released.is_empty() && d.label.is_empty() { "FAIL (no album details)" } else { "PASS" });
+            }
+            None => println!("no track\nFAIL"),
+        }
+    });
+}
+
+/// The details of `uris` from librespot's metadata, in order; unreadable ones are left out.
+pub async fn tracks_meta(session: &Session, uris: &[String]) -> Vec<lightify_core::Track> {
+    use librespot_metadata::Metadata;
+    let ids: Vec<librespot_core::SpotifyUri> =
+        uris.iter().filter_map(|u| librespot_core::SpotifyUri::from_uri(u).ok()).collect();
+    fetch_all(session, ids, |s, u| async move { librespot_metadata::Track::get(&s, &u).await.ok() })
+        .await
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let uri = t.id.to_uri().ok()?;
+            let id = match &t.id {
+                librespot_core::SpotifyUri::Track { id } => id.to_base62().ok()?,
+                _ => return None,
+            };
+            let artist_ids: Vec<String> = t.artists.iter().filter_map(|a| artist_base62(&a.id)).collect();
+            let artists = t.artists.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", ");
+            let album_id = match &t.album.id {
+                librespot_core::SpotifyUri::Album { id } => id.to_base62().unwrap_or_default(),
+                _ => String::new(),
+            };
+            let mut cover = image_url(&t.album.covers);
+            if cover.is_empty() {
+                cover = image_url(&t.album.cover_group);
+            }
+            Some(lightify_core::Track {
+                id,
+                name: t.name.clone(),
+                artists,
+                artist_ids,
+                album: t.album.name.clone(),
+                album_id,
+                duration_ms: t.duration.max(0) as u64,
+                uri,
+                album_art: cover,
+                added_at: None,
+                is_playable: true,
+            })
+        })
+        .collect()
+}
+
+fn image_url(images: &librespot_metadata::image::Images) -> String {
+    // The widest one: the page draws portraits at up to 64 px, and the header larger.
+    images
+        .iter()
+        .max_by_key(|i| i.width)
+        .map(|i| format!("https://i.scdn.co/image/{}", i.id.to_base16().unwrap_or_default()))
+        .filter(|u| !u.ends_with('/'))
+        .unwrap_or_default()
+}
+
+/// Read an artist's related artists, top tracks and portrait from librespot's
+/// metadata and radio (spclient, not the Web API, so none of the dev-mode quota).
+///
+/// "Fans also like": the metadata's own `related` list when Spotify fills it (it came
+/// back empty on 2026-12-05), otherwise the artists heard most on the artist's radio
+/// (`spotify:station:artist:<id>`, the resolve stations already use), most frequent
+/// first, then by first appearance.
+pub async fn artist_info(session: &Session, artist_id: &str) -> Result<ArtistInfo, String> {
+    use librespot_metadata::Metadata;
+    const RELATED_MAX: usize = 12;
+    const RADIO_TRACKS: usize = 40;
+    let uri = librespot_core::SpotifyUri::from_uri(&format!("spotify:artist:{artist_id}")).map_err(|e| e.to_string())?;
+    let artist = librespot_metadata::Artist::get(session, &uri).await.map_err(|e| e.to_string())?;
+    let mut related: Vec<RelatedArtist> = artist
+        .related
+        .iter()
+        .filter_map(|a| {
+            let id = artist_base62(&a.id)?;
+            Some(RelatedArtist { id, name: a.name.clone(), image: image_url(&a.portraits) })
+        })
+        .filter(|a| !a.name.is_empty() && a.id != artist_id)
+        .take(RELATED_MAX)
+        .collect();
+    if related.is_empty() {
+        let station = format!("spotify:station:artist:{artist_id}");
+        let ctx = tokio::time::timeout(STATION_RESOLVE_TIMEOUT, session.spclient().get_context(&station))
+            .await
+            .map_err(|_| "radio timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        let track_uris: Vec<librespot_core::SpotifyUri> = ctx
+            .pages
+            .into_iter()
+            .flat_map(|p| p.tracks)
+            .filter_map(|t| t.uri)
+            .filter(|u| u.starts_with("spotify:track:"))
+            .take(RADIO_TRACKS)
+            .filter_map(|u| librespot_core::SpotifyUri::from_uri(&u).ok())
+            .collect();
+        let tracks: Vec<librespot_metadata::Track> =
+            fetch_all(session, track_uris, |s, u| async move { librespot_metadata::Track::get(&s, &u).await.ok() })
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
+        // (id, name, count, first seen)
+        let mut seen: Vec<(String, String, usize, usize)> = Vec::new();
+        for (i, t) in tracks.iter().enumerate() {
+            for a in t.artists.iter() {
+                let Some(id) = artist_base62(&a.id) else { continue };
+                if id == artist_id {
+                    continue;
+                }
+                match seen.iter_mut().find(|s| s.0 == id) {
+                    Some(s) => s.2 += 1,
+                    None => seen.push((id, a.name.clone(), 1, i)),
+                }
+            }
+        }
+        seen.sort_by(|a, b| b.2.cmp(&a.2).then(a.3.cmp(&b.3)));
+        seen.truncate(RELATED_MAX);
+        // Portraits: the track's artist entries carry names only.
+        let ids: Vec<librespot_core::SpotifyUri> = seen
+            .iter()
+            .filter_map(|s| librespot_core::SpotifyUri::from_uri(&format!("spotify:artist:{}", s.0)).ok())
+            .collect();
+        let full: Vec<Option<librespot_metadata::Artist>> =
+            fetch_all(session, ids, |s, u| async move { librespot_metadata::Artist::get(&s, &u).await.ok() }).await;
+        related = seen
+            .into_iter()
+            .zip(full)
+            .map(|((id, name, ..), a)| {
+                let image = a
+                    .as_ref()
+                    .map(|a| {
+                        let p = image_url(&a.portraits);
+                        if p.is_empty() { image_url(&a.portrait_group) } else { p }
+                    })
+                    .unwrap_or_default();
+                let name = a.map(|a| a.name).filter(|n| !n.is_empty()).unwrap_or(name);
+                RelatedArtist { id, name, image }
+            })
+            .filter(|a| !a.name.is_empty())
+            .collect();
+    }
+    let country = session.country();
+    let top = artist
+        .top_tracks
+        .iter()
+        .find(|t| t.country == country)
+        .or_else(|| artist.top_tracks.first());
+    let top_tracks: Vec<String> = top
+        .map(|t| t.tracks.iter().filter_map(|u| u.to_uri().ok()).collect::<Vec<String>>())
+        .unwrap_or_default();
+    let mut portrait = image_url(&artist.portraits);
+    if portrait.is_empty() {
+        portrait = image_url(&artist.portrait_group);
+    }
+    let top = tracks_meta(session, &top_tracks).await;
+    Ok(ArtistInfo { related, top_tracks, portrait, top })
+}
+
+/// Run `f` for every item at once (each a metadata request), results in input order.
+async fn fetch_all<T, R, F, Fut>(session: &Session, items: Vec<T>, f: F) -> Vec<Option<R>>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(Session, T) -> Fut,
+    Fut: std::future::Future<Output = Option<R>> + Send + 'static,
+{
+    let mut set = tokio::task::JoinSet::new();
+    let n = items.len();
+    for (i, item) in items.into_iter().enumerate() {
+        let fut = f(session.clone(), item);
+        set.spawn(async move { (i, fut.await) });
+    }
+    let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
+    while let Some(Ok((i, r))) = set.join_next().await {
+        out[i] = r;
+    }
+    out
+}
+
+fn artist_base62(uri: &librespot_core::SpotifyUri) -> Option<String> {
+    match uri {
+        librespot_core::SpotifyUri::Artist { id } => id.to_base62().ok(),
+        _ => None,
+    }
+}
+
+/// A session on the cached streaming sign-in with no Connect device and no player:
+/// for diagnostics and headless renders, which must leave a running Lightify alone.
+pub async fn bare_session() -> Result<Session, String> {
+    let cache_dir = crate::engine::cache_dir();
+    let cache = Cache::new(Some(&cache_dir), None, None, None).map_err(|e| format!("cache: {e}"))?;
+    let creds = cache.credentials().ok_or_else(|| "no cached streaming sign-in".to_string())?;
+    let session = Session::new(SessionConfig::default(), None);
+    session.connect(creds, false).await.map_err(|e| format!("connect: {e}"))?;
+    Ok(session)
+}
+
+/// `--probe-artist <id>`: what `artist_info` returns, on a bare session (no Connect
+/// device, nothing played), so a running Lightify is left alone.
+pub fn probe_artist(artist_id: &str) {
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => return println!("runtime: {e}\nFAIL"),
+    };
+    rt.block_on(async {
+        let session = match bare_session().await {
+            Ok(s) => s,
+            Err(e) => return println!("{e}\nFAIL"),
+        };
+        println!("country {}", session.country());
+        match artist_info(&session, artist_id).await {
+            Ok(info) => {
+                println!("portrait: {}", info.portrait);
+                println!("related ({}):", info.related.len());
+                for a in &info.related {
+                    println!("  {} {} {}", a.id, a.name, a.image);
+                }
+                println!("top tracks ({} of {}):", info.top.len(), info.top_tracks.len());
+                for t in info.top.iter().take(10) {
+                    println!("  {} \u{2014} {} [{}]", t.name, t.artists, t.album);
+                }
+                println!("{}", if info.related.is_empty() { "FAIL (no related artists)" } else { "PASS" });
+            }
+            Err(e) => println!("artist: {e}\nFAIL"),
+        }
+        session.shutdown();
+    });
+}
+
 /// The user's shuffle/repeat as load options — a load otherwise resets both.
 fn load_options(shuffle: bool, repeat: &str) -> librespot_connect::Options {
     librespot_connect::Options {
@@ -1140,7 +1504,18 @@ fn command_loop(
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     log: Arc<Log>,
 ) {
-    for cmd in cmd_rx.iter() {
+    // A command read while merging appends (`coalesce_appends`) runs next.
+    let mut held: Option<Cmd> = None;
+    loop {
+        let cmd = match held.take() {
+            Some(c) => c,
+            None => match cmd_rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
+        let (cmd, next) = coalesce_appends(cmd, &cmd_rx);
+        held = next;
         match cmd {
             // Every spirc call below used to discard its Result with `let _ =` — if
             // the local Connect session wasn't actually the one Spotify considered
@@ -1363,6 +1738,49 @@ fn command_loop(
                     }
                 });
             }
+            Cmd::TrackInfo { uri, seq } => {
+                let (sess, log, on_event) = (session.clone(), Arc::clone(&log), Arc::clone(&on_event));
+                rt.spawn(async move {
+                    match tokio::time::timeout(std::time::Duration::from_secs(20), track_details(&sess, &uri)).await {
+                        Ok(Some(info)) => on_event(Event::TrackInfo { seq, uri, info }),
+                        Ok(None) => log.line(&format!("trackinfo: nothing for {uri}")),
+                        Err(_) => log.line("trackinfo timed out"),
+                    }
+                });
+            }
+            Cmd::TrackMeta { uris, seq } => {
+                let (sess, log, on_event) = (session.clone(), Arc::clone(&log), Arc::clone(&on_event));
+                rt.spawn(async move {
+                    let t = std::time::Instant::now();
+                    match tokio::time::timeout(std::time::Duration::from_secs(20), tracks_meta(&sess, &uris)).await {
+                        Ok(tracks) => {
+                            log.line(&format!("trackmeta: {} of {} in {} ms", tracks.len(), uris.len(), t.elapsed().as_millis()));
+                            on_event(Event::TrackMeta { seq, tracks });
+                        }
+                        Err(_) => log.line("trackmeta timed out"),
+                    }
+                });
+            }
+            Cmd::ArtistInfo { artist_id, seq } => {
+                let (sess, log, on_event) = (session.clone(), Arc::clone(&log), Arc::clone(&on_event));
+                rt.spawn(async move {
+                    let t = std::time::Instant::now();
+                    let r = tokio::time::timeout(std::time::Duration::from_secs(20), artist_info(&sess, &artist_id)).await;
+                    match r {
+                        Ok(Ok(info)) => {
+                            log.line(&format!(
+                                "artistinfo {artist_id}: {} related, {} top in {} ms",
+                                info.related.len(),
+                                info.top.len(),
+                                t.elapsed().as_millis()
+                            ));
+                            on_event(Event::ArtistInfo { seq, artist_id, info });
+                        }
+                        Ok(Err(e)) => log.line(&format!("artistinfo {artist_id} failed: {e}")),
+                        Err(_) => log.line(&format!("artistinfo {artist_id} timed out")),
+                    }
+                });
+            }
             Cmd::StationTracks { context_uri, seq, raw } => {
                 let station_uri = match context_uri.strip_prefix("spotify:") {
                     Some(rest) if !raw && !rest.starts_with("station:") => format!("spotify:station:{rest}"),
@@ -1415,6 +1833,28 @@ fn command_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn appends_in_a_burst_become_one() {
+        let (tx, rx) = std::sync::mpsc::channel::<super::Cmd>();
+        let app = |a: &str, u: &str| super::Cmd::AppendTracks { anchor: a.into(), uris: vec![u.into()] };
+        tx.send(app("x", "2")).unwrap();
+        tx.send(app("x", "3")).unwrap();
+        tx.send(app("y", "4")).unwrap();
+        tx.send(super::Cmd::Next).unwrap();
+        let (merged, held) = super::coalesce_appends(app("x", "1"), &rx);
+        match merged {
+            super::Cmd::AppendTracks { anchor, uris } => {
+                assert_eq!(anchor, "x");
+                assert_eq!(uris, vec!["1", "2", "3"]);
+            }
+            _ => panic!("not an append"),
+        }
+        // A different list's append is not merged in, and runs next.
+        assert!(matches!(held, Some(super::Cmd::AppendTracks { ref anchor, .. }) if anchor == "y"));
+        let (next, held) = super::coalesce_appends(super::Cmd::Next, &rx);
+        assert!(matches!(next, super::Cmd::Next) && held.is_none());
+    }
+
     use super::{
         failure_notice, initial_volume, keep_current_request, keep_disconnect_report, keep_shuffle_report, load_problem_words, note_load_problem,
         percent_to_volume, recent_load_problem, repeat_calls, volume_to_percent,

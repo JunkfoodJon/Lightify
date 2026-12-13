@@ -3460,7 +3460,7 @@ version = "1.0.0"
 
 [[package]]
 name = "lightify-shell"
-version = "2.3.22"
+version = "2.3.29"
 dependencies = [
  "ab_glyph",
  "arboard",

@@ -128,7 +128,6 @@ enum Cmd {
     BpSelectGenre(usize),
     BpSetMode(String),  // tracks | hype | releases
     BpPlay(usize),
-    BpOpenExternal,     // open the current chart URL in the default browser
     /// Self-sent by `bp_fetch`'s task: the chart for `genre`/`kind`, from fetch `seq`.
     BpFetched { seq: u64, genre: usize, kind: String, result: Result<Vec<BeatportTrack>, String> },
     /// Self-sent by `bp_refill_background`'s spawned task once a refill pass
@@ -210,11 +209,28 @@ enum Cmd {
     PlaySelection,
     QueueSelection,
     CreatePlaylistFromSelection,
+    /// "Add to playlist…": a second menu of the playlists this account can change (and
+    /// "New playlist…") for these songs.
+    PickPlaylist(Vec<String>),
+    /// Add these songs to one of the user's playlists (from the picker or a drop).
+    AddToPlaylist { id: String, name: String, uris: Vec<String> },
+    /// "New playlist" (empty) or "New playlist…" from the picker: the name prompt, then a
+    /// playlist made with these songs (none for an empty one).
+    NewPlaylistWith(Vec<String>),
+    /// "Remove from playlist" in a list of the user's own: every copy of each song goes.
+    RemoveFromPlaylist { id: String, uris: Vec<String> },
+    /// Songs carried onto a library row (`drop-on-playlist`): what was picked up (menu
+    /// kind 4 a QUEUE/RECENT row, 6 the song playing), and the library display row.
+    DropOnPlaylist { kind: i32, index: usize, row: usize },
     /// The name prompt for a new playlist: the name typed, or dismissed.
     PlaylistNamed(String),
     PlaylistNameCancelled,
     /// Everything the Local library view does (`local_ui`).
     Local(local_ui::LocalCmd),
+    /// Local's hearts: which of these songs (the files' Spotify links) are in Liked Songs.
+    LocalLikedCheck(Vec<String>),
+    /// A heart clicked in Local on a file that names a Spotify song: like / unlike it.
+    LocalLike(String, bool),
     // ── Search result menus ──
     QueueSearchTrack(usize),
     LikeSearchTrack(usize),
@@ -275,6 +291,20 @@ enum Cmd {
     ListFilter(String),
     // ── Search: Enter in the box opens the top result ──
     SearchEnter,
+    /// Open an artist's page (the search tab's artist drill-in) from anywhere: a
+    /// "Go to artist" row of a track menu, or a "Fans also like" portrait.
+    OpenArtist { id: String, name: String },
+    /// A "Fans also like" portrait on the open artist page, by index.
+    OpenRelatedArtist(usize),
+    /// The now-playing info page opened (true) or closed.
+    InfoOpened(bool),
+    /// Open the info page from a menu: on this song, or (None) on the one playing.
+    InfoShow(Option<Box<Track>>),
+    /// A "Fans also like" artist on the info page.
+    InfoOpenRelated(usize),
+    /// An info-page action chip (0 like, 1 add to playlist, 2 queue, 3 station,
+    /// 4 download, 5 share) on the song the page shows.
+    InfoAction(i32),
     /// Settings › language switched: say everything the worker put on screen again
     /// in the new language (`switch_language`).
     Relabel,
@@ -487,18 +517,41 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     if args.iter().any(|a| a == "--probe-downloader") {
         // Start the bridge, then let the idle monitor stop it (set
-        // LIGHTIFY_DOWNLOADER_IDLE_SECS to keep this short) and report.
+        // LIGHTIFY_DOWNLOADER_IDLE_SECS to keep this short) and report. Along the way,
+        // what Settings and an open Downloads panel do must neither start the bridge
+        // nor keep it up.
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+        let settings = rt.block_on(downloader::status_if_running());
+        println!(
+            "before: Settings' check started the bridge: {} (answer: {})",
+            downloader::running(),
+            match &settings { None => "none".to_string(), Some(Ok(st)) => st.summary(), Some(Err(e)) => e.clone() }
+        );
         let t0 = std::time::Instant::now();
         match rt.block_on(downloader::status()) {
             Ok(st) => println!("bridge up in {:.1}s: {}", t0.elapsed().as_secs_f32(), st.summary()),
             Err(e) => return Ok(println!("bridge failed: {e}")),
         }
+        // The Downloads panel's poll, every 1.5 s, the whole time: it used to count as use.
         let t1 = std::time::Instant::now();
+        let mut polls = 0u32;
         while downloader::running() && t1.elapsed() < Duration::from_secs(900) {
-            std::thread::sleep(Duration::from_millis(250));
+            let _ = rt.block_on(downloader::snapshot());
+            polls += 1;
+            std::thread::sleep(Duration::from_millis(1500));
         }
-        println!("bridge stopped by the idle monitor after {:.1}s: {}", t1.elapsed().as_secs_f32(), !downloader::running());
+        println!(
+            "bridge stopped by the idle monitor after {:.1}s with the panel polling ({polls} polls): {}",
+            t1.elapsed().as_secs_f32(),
+            !downloader::running()
+        );
+        let _ = rt.block_on(downloader::snapshot());
+        let after = rt.block_on(downloader::status_if_running());
+        println!(
+            "after: panel poll + Settings' check restarted the bridge: {} (Settings shows: {})",
+            downloader::running(),
+            match &after { None => "none".to_string(), Some(Ok(st)) => st.summary(), Some(Err(e)) => e.clone() }
+        );
         std::thread::sleep(Duration::from_secs(3)); // let the temp-folder cleanup finish
         return Ok(());
     }
@@ -714,6 +767,19 @@ fn main() -> Result<(), slint::PlatformError> {
         render_to_png(&path, w, h, None);
         return Ok(());
     }
+    if let Some(pos) = args.iter().position(|a| a == "--shot-info") {
+        // --shot-info <out.png> [WxH]: the now-playing info page (sample data, built by
+        // the same `info_rows` the worker uses).
+        let path = args.get(pos + 1).cloned().unwrap_or_else(|| "shot-info.png".into());
+        let (w, h) = args
+            .get(pos + 2)
+            .and_then(|s| s.split_once('x'))
+            .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
+            .unwrap_or((980u32, 660u32));
+        SHOT_INFO.store(true, std::sync::atomic::Ordering::Relaxed);
+        render_to_png(&path, w, h, None);
+        return Ok(());
+    }
     if let Some(pos) = args.iter().position(|a| a == "--shot-bpqueue") {
         // --shot-bpqueue <lining|done> <out.png>: the QUEUE panel while a Beatport chart
         // lines up (found rows, the one being looked up, the rest waiting), or once
@@ -722,6 +788,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let path = args.get(pos + 2).cloned().unwrap_or_else(|| "shot-bpqueue.png".into());
         SHOT_BP_QUEUE.store(if done { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
         render_to_png(&path, 980, 660, None);
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--selftest-info") {
+        selftest_info();
         return Ok(());
     }
     if args.iter().any(|a| a == "--selftest-dismiss") {
@@ -734,6 +804,16 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     if args.iter().any(|a| a == "--selftest-fade") {
         selftest_fade();
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--probe-trackinfo") {
+        // --probe-trackinfo <track uri>: the info page's album details, read live.
+        audio_engine::probe_trackinfo(args.get(pos + 1).map(|s| s.as_str()).unwrap_or(""));
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--probe-artist") {
+        // --probe-artist <artist id>: related artists + top tracks from librespot metadata.
+        audio_engine::probe_artist(args.get(pos + 1).map(|s| s.as_str()).unwrap_or(""));
         return Ok(());
     }
     if args.iter().any(|a| a == "--selftest-presence") {
@@ -995,8 +1075,52 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = tx.clone();
+        app.on_open_related_artist(move |i| {
+            let _ = tx.send(Cmd::OpenRelatedArtist(i.max(0) as usize));
+        });
+    }
+    {
+        let tx = tx.clone();
+        app.on_info_opened(move |open| {
+            let _ = tx.send(Cmd::InfoOpened(open));
+        });
+    }
+    {
+        let tx = tx.clone();
+        let tx2 = tx.clone();
+        app.on_info_open_related(move |i| {
+            let _ = tx.send(Cmd::InfoOpenRelated(i.max(0) as usize));
+        });
+        app.on_info_action(move |i| {
+            let _ = tx2.send(Cmd::InfoAction(i));
+        });
+    }
+    {
+        let tx = tx.clone();
         app.on_restart_engine(move || {
             let _ = tx.send(Cmd::RestartEngine);
+        });
+    }
+    // Settings › sound quality: saved beside the engine's cache, then the engine restarts
+    // so its player streams at the new bitrate (librespot fixes it when the player is built).
+    app.set_stream_quality(audio_engine::stream_quality(&engine::cache_dir()).into());
+    {
+        let tx = tx.clone();
+        let weak = app.as_weak();
+        app.on_set_stream_quality(move |key| {
+            let key = key.to_string();
+            if let Some(app) = weak.upgrade() {
+                if app.get_stream_quality() == key.as_str() {
+                    return;
+                }
+                match audio_engine::set_stream_quality(&engine::cache_dir(), &key) {
+                    Ok(()) => {
+                        app.set_stream_quality(key.into());
+                        let _ = tx.send(Cmd::RestartEngine);
+                    }
+                    Err(e) => set_status(&weak, tr!("Couldn't save the sound quality: {}", e)),
+                }
+            }
         });
     }
     {
@@ -1168,12 +1292,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx = tx.clone();
         app.on_bp_play(move |i| {
             let _ = tx.send(stamp_shown(SEL_BEATPORT as usize, Cmd::BpPlay(i.max(0) as usize)));
-        });
-    }
-    {
-        let tx = tx.clone();
-        app.on_bp_open_external(move || {
-            let _ = tx.send(Cmd::BpOpenExternal);
         });
     }
     {
@@ -1445,6 +1563,16 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = tx.clone();
+        let tx2 = tx.clone();
+        app.on_new_playlist(move || {
+            let _ = tx2.send(Cmd::NewPlaylistWith(Vec::new()));
+        });
+        app.on_drop_on_playlist(move |kind, index, row| {
+            let _ = tx.send(Cmd::DropOnPlaylist { kind, index: index.max(0) as usize, row: row.max(0) as usize });
+        });
+    }
+    {
+        let tx = tx.clone();
         app.on_clear_selection(move || {
             let _ = tx.send(Cmd::ClearSelection);
         });
@@ -1646,6 +1774,34 @@ async fn worker(
     // Station lane: on while a station owns "what plays next", plus the uris we put in
     // the device queue so leftovers can be recognised later.
     let mut station_active = false;
+    // The open artist page: (request seq, artist id), and its "Fans also like" row.
+    let mut artist_seq: u64 = 0;
+    // The now-playing info page: open, what it was last filled for (song + up next),
+    // the engine requests' seq (its own range, apart from the artist page's), and the
+    // engine's answers for the song showing.
+    let mut info_open = false;
+    let mut info_sig = String::new();
+    let mut info_seq: u64 = 1 << 40;
+    let mut info_details: Option<audio_engine::TrackDetails> = None;
+    let mut info_related: Vec<audio_engine::RelatedArtist> = Vec::new();
+    // Info answers kept for this run: a song's details by uri, an artist's "fans also
+    // like" by artist id. Reopening the page, going back to a song, or the song after
+    // one prefetched (`info_prefetch`) shows at once instead of waiting seconds on the
+    // artist radio each time. Bounded; cleared whole when full.
+    let mut info_cache_details: std::collections::HashMap<String, audio_engine::TrackDetails> = Default::default();
+    let mut info_cache_related: std::collections::HashMap<String, Vec<audio_engine::RelatedArtist>> = Default::default();
+    // The artist each outstanding info `artistinfo` asked about, by seq.
+    let mut info_artist_for: std::collections::HashMap<u64, String> = Default::default();
+    const INFO_CACHE_MAX: usize = 256;
+    let mut info_prefetch_seq: u64 = 1 << 41;
+    // The song the page shows when it isn't the playing one ("Song info" in a list).
+    let mut info_subject: Option<Track> = None;
+    let mut artist_page: Option<(u64, String)> = None;
+    let mut artist_related: Vec<audio_engine::RelatedArtist> = Vec::new();
+    // A station's QUEUE list being filled in (`request_station_meta`): (seq, the song it
+    // follows, the hand-queued songs ahead of it).
+    let mut station_meta: Option<(u64, String, Vec<Track>)> = None;
+    let mut station_meta_seq: u64 = 0;
     let mut station_queued: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Playlist-hit pager for the results list (PLAYLISTS filter only, like the host).
     let mut sp_offset: u32 = 0;
@@ -1680,7 +1836,11 @@ async fn worker(
 
     // Beatport tab state (genres are static; the chart loads on first tab open).
     let bp_genres = lightify_core::beatport_genres();
-    let mut bp_idx: usize = 0;
+    // Tech House until another genre is picked (Overall has no source since 2026-11).
+    let mut bp_idx: usize = lightify_core::beatport_genres()
+        .iter()
+        .position(|(_, s)| s == lightify_core::beatport::DEFAULT_GENRE)
+        .unwrap_or(0);
     let mut bp_kind = String::from("tracks");
     let mut bp_loaded = false;
     // Bumped by every chart fetch: a `Cmd::BpFetched` from an older one is dropped.
@@ -1715,6 +1875,7 @@ async fn worker(
     const VOLUME_SETTLE: Duration = Duration::from_secs(3);
     let mut volume_pending_until: Option<tokio::time::Instant> = None;
     push_bp_genres(&weak, &bp_genres);
+    bp_fit_kind(&weak, &bp_genres, bp_idx, &mut bp_kind);
 
     // Settings state (device picker + configurable poll interval).
     // Default 5s (SLOW) to keep steady-state Web-API pressure low — the dev-mode quota
@@ -2246,6 +2407,17 @@ async fn worker(
                         pending_create = Some(c);
                         continue;
                     }
+                    Cmd::NewPlaylistWith(uris) => {
+                        let note = if uris.is_empty() { tr!("A new, empty playlist") } else { name_note_selected(uris.len()) };
+                        let _ = weak.upgrade_in_event_loop(move |a| {
+                            a.set_name_prompt_side(0);
+                            a.set_name_prompt_note(note.into());
+                            a.set_name_prompt_open(true);
+                        });
+                        pending_sel = Some((uris, Default::default(), sel_scope));
+                        pending_create = Some(Cmd::NewPlaylistWith(Vec::new()));
+                        continue;
+                    }
                     Cmd::PlaylistNamed(name) => {
                         let name = name.trim().to_string();
                         if name.is_empty() && pending_create.is_some() {
@@ -2261,7 +2433,7 @@ async fn worker(
                             Some(c) => {
                                 named = Some(name);
                                 if let Some((uris, sel, scope)) = pending_sel.take() {
-                                    if selected.is_empty() && matches!(c, Cmd::BpCreatePlaylist) {
+                                    if !sel.is_empty() && selected.is_empty() && matches!(c, Cmd::BpCreatePlaylist) {
                                         // Beatport rows don't move with playback, so the
                                         // picked rows are still the picked tracks.
                                         selected = sel;
@@ -2328,6 +2500,8 @@ async fn worker(
                         // An open prompt: the name prompt's note, the delete confirmation.
                         let note = match (&pending_create, &pending_sel) {
                             (Some(Cmd::SidebarCreatePlaylist), _) => Some(name_note_queue(sidebar_tracks.len())),
+                            (Some(Cmd::NewPlaylistWith(_)), Some((u, _, _))) if u.is_empty() => Some(tr!("A new, empty playlist")),
+                            (Some(Cmd::NewPlaylistWith(_)), Some((u, _, _))) => Some(name_note_selected(u.len())),
                             (Some(_), Some((_, sel, _))) => Some(name_note_selected(sel.len())),
                             _ => None,
                         };
@@ -2835,23 +3009,103 @@ async fn worker(
                                     }
                                 }
                                 SearchAction::Artist { id, name } => {
-                                    s_tracks.clear();
-                                    // No real context behind a synthesized artist
-                                    // track list — playing from it falls back to a
-                                    // plain uri list, same as Liked Songs.
-                                    s_context = None;
-                                    set_search_drill(&weak, true, name.clone());
-                                    // The artist's discography, a page of releases at a
-                                    // time as the list scrolls (`artists/{id}/top-tracks`
-                                    // 403s for this client id, and an artist-name track
-                                    // search mostly returns other artists).
-                                    s_pager = TrackPager::start(PagerSource::Artist(id), &name);
-                                    load_next_search_page(
-                                        &weak, &mut session, &mut s_pager, &mut s_tracks,
-                                    )
-                                    .await;
+                                    let _ = self_tx.send(Cmd::OpenArtist { id, name });
                                 }
                             }
+                        }
+                    }
+                    Cmd::OpenArtist { id, name } => {
+                        if id.is_empty() {
+                            set_status(&weak, tr!("No artist to open"));
+                        } else {
+                            // The artist page lives in the search tab; from another tab
+                            // (or with the panel collapsed) nothing visible happened.
+                            set_tab(&weak, 1);
+                            let _ = weak.upgrade_in_event_loop(|app| app.set_left_collapsed(false));
+                            drop_selection(&weak, SEL_SEARCH_DRILL, &mut selected, &mut sel_anchor, &mut sel_scope);
+                            s_tracks.clear();
+                            // No real context behind a synthesized artist track list —
+                            // playing from it falls back to a plain uri list, same as
+                            // Liked Songs.
+                            s_context = None;
+                            set_search_drill(&weak, true, name.clone());
+                            // "Fans also like", the top tracks and a portrait come from
+                            // the engine's own session (librespot metadata, no Web-API
+                            // quota); without the engine the page is the discography alone.
+                            artist_seq += 1;
+                            artist_page = Some((artist_seq, id.clone()));
+                            artist_related.clear();
+                            if engine::running() {
+                                engine::send(
+                                    &serde_json::json!({ "cmd": "artistinfo", "artist_id": id, "seq": artist_seq }).to_string(),
+                                );
+                            }
+                            // The artist's discography, a page of releases at a time as
+                            // the list scrolls (`artists/{id}/top-tracks` 403s for this
+                            // client id, and an artist-name track search mostly returns
+                            // other artists).
+                            s_pager = TrackPager::start(PagerSource::Artist(id), &name);
+                            load_next_search_page(&weak, &mut session, &mut s_pager, &mut s_tracks).await;
+                        }
+                    }
+                    Cmd::OpenRelatedArtist(i) => {
+                        if let Some(a) = artist_related.get(i).cloned() {
+                            let _ = self_tx.send(Cmd::OpenArtist { id: a.id, name: a.name });
+                        }
+                    }
+                    Cmd::InfoOpened(open) => {
+                        info_open = open;
+                        // The title or artist line: the playing song.
+                        info_subject = None;
+                        // Filled at the end of this pass (below), from scratch.
+                        info_sig.clear();
+                    }
+                    Cmd::InfoShow(t) => {
+                        info_open = true;
+                        info_subject = t.map(|t| *t).filter(|t| t.uri != current_uri(&last));
+                        info_sig.clear();
+                        let _ = weak.upgrade_in_event_loop(|app| app.set_info_open(true));
+                    }
+                    Cmd::InfoAction(i) => {
+                        let playing = info_subject.is_none();
+                        let subject = info_subject.clone().or_else(|| last.as_ref().and_then(|p| p.track.clone()));
+                        if let Some(s) = subject.filter(|s| !s.uri.is_empty()) {
+                            match i {
+                                0 if playing => {
+                                    let _ = self_tx.send(Cmd::ToggleLike);
+                                }
+                                1 => {
+                                    let _ = self_tx.send(Cmd::PickPlaylist(vec![s.uri.clone()]));
+                                }
+                                2 if playing => {
+                                    let _ = self_tx.send(Cmd::AddQueue);
+                                }
+                                2 => match queue_one(&mut session, &s.uri, engine_owns_playback(&last, &engine_device_id)).await {
+                                    Ok(()) => {
+                                        mirror_queued(&mut queue_mirror, &mut sidebar_generation, &[s.uri.clone()], &[std::slice::from_ref(&s)]);
+                                        if sidebar_mode == 1 {
+                                            let _ = self_tx.send(Cmd::RefreshQueueSidebar);
+                                        }
+                                        set_status(&weak, tr!("Added to queue"));
+                                    }
+                                    Err(e) => set_status(&weak, e),
+                                },
+                                3 => {
+                                    let _ = self_tx.send(Cmd::StationFromUri(s.uri.clone()));
+                                }
+                                4 if !s.id.is_empty() => {
+                                    let _ = self_tx.send(Cmd::Download { url: format!("https://open.spotify.com/track/{}", s.id), label: s.name.clone() });
+                                }
+                                5 => share_spotify_link(&weak, "track", &s.id),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Cmd::InfoOpenRelated(i) => {
+                        if let Some(a) = info_related.get(i).cloned() {
+                            info_open = false;
+                            let _ = weak.upgrade_in_event_loop(|app| app.set_info_open(false));
+                            let _ = self_tx.send(Cmd::OpenArtist { id: a.id, name: a.name });
                         }
                     }
                     // Shuffle / repeat. Both used to send the change and re-read Spotify
@@ -3099,6 +3353,8 @@ async fn worker(
                             push_liked(&weak, liked.on, true);
                             match session.set_track_saved(&id, target).await {
                                 Ok(()) => {
+                                    // Local's rows for this song follow the player's heart.
+                                    local_ui::note_liked(vec![(format!("spotify:track:{id}"), target)]);
                                     liked.id = id;
                                     liked.on = target;
                                     push_liked(&weak, target, false);
@@ -3111,6 +3367,29 @@ async fn worker(
                                     push_liked(&weak, liked.on, false);
                                     set_status(&weak, tr!("Like — {}", e));
                                 }
+                            }
+                        }
+                    }
+                    Cmd::LocalLikedCheck(uris) => match session.are_tracks_saved(&uris).await {
+                        Ok(flags) => local_ui::note_liked(uris.into_iter().zip(flags).collect()),
+                        // Unknown stays unknown (an empty heart); the next run asks again.
+                        Err(e) => eprintln!("local hearts: {e}"),
+                    },
+                    Cmd::LocalLike(uri, on) => {
+                        let id = uri.strip_prefix("spotify:track:").unwrap_or_default().to_string();
+                        match session.set_track_saved(&id, on).await {
+                            Ok(()) => {
+                                // The song playing: the player's heart follows Local's.
+                                if liked.id == id {
+                                    liked.on = on;
+                                    push_liked(&weak, on, false);
+                                }
+                                local_ui::note_liked(vec![(uri, on)]);
+                                set_status(&weak, if on { tr!("Saved to Liked Songs") } else { tr!("Removed from Liked Songs") });
+                            }
+                            Err(e) => {
+                                local_ui::note_liked(vec![(uri, !on)]);
+                                set_status(&weak, tr!("Like — {}", e));
                             }
                         }
                     }
@@ -3788,11 +4067,33 @@ async fn worker(
                                 // while the panel shows Spotify's ~20-row read: skip to it
                                 // inside the list, which stays whole. Re-played as a list,
                                 // those rows replaced the rest of it (BUGS-PLAN QD8).
-                                let list_row = ctx.is_none() && queue_mirror.as_ref().map_or(true, |m| m.from_spotify);
+                                // A station's list (engine_list) too, whatever context
+                                // the last poll still names: it replaced that context.
+                                let list_row = queue_mirror.as_ref().is_some_and(|m| m.engine_list)
+                                    || (ctx.is_none() && queue_mirror.as_ref().map_or(true, |m| m.from_spotify));
                                 let skip_to = sidebar_mode == 1
                                     && (i < hand_head || list_row)
                                     && engine_owns_playback(&last, &engine_device_id)
                                     && !last_is_stale(&last, &engine_track_name);
+                                // Songs queued by hand above the clicked row were jumped
+                                // past. A load spares the engine's user queue, so they
+                                // played right after the clicked song while the panel no
+                                // longer listed them: the "next song" was one from behind.
+                                // On our engine they go (as the skip path's do); on
+                                // another device the Web API can't remove them, so the
+                                // panel keeps listing them, first, as they will play.
+                                let mut keep_hand = false;
+                                if !skip_to && sidebar_mode == 1 && hand_head > 0 && i >= hand_head {
+                                    if engine_owns_playback(&last, &engine_device_id) {
+                                        for skipped in &sidebar_tracks[..hand_head.min(i)] {
+                                            engine::send(
+                                                &serde_json::json!({ "cmd": "removefromqueue", "uri": skipped.uri, "nth": 0 }).to_string(),
+                                            );
+                                        }
+                                    } else {
+                                        keep_hand = true;
+                                    }
+                                }
                                 let r = match ctx {
                                     _ if skip_to => {
                                         if i < hand_head {
@@ -3868,6 +4169,7 @@ async fn worker(
                                         } else {
                                             QueueMirror::new(t.uri.clone(), rest)
                                         };
+                                        let m = if keep_hand { m.keeping_queued(queue_mirror.as_ref()) } else { m };
                                         let shuffled = last.as_ref().is_some_and(|p| p.shuffle_state);
                                         queue_mirror = (!shuffled).then(|| m.replacing(&previous));
                                         sidebar_generation += 1;
@@ -3895,6 +4197,7 @@ async fn worker(
                             bp_idx = i;
                             bp_loaded = true;
                             set_bp_genre_selected(&weak, i, label.clone());
+                            bp_fit_kind(&weak, &bp_genres, bp_idx, &mut bp_kind);
                             drop_selection(&weak, SEL_BEATPORT, &mut selected, &mut sel_anchor, &mut sel_scope);
                             bp_fetch(&weak, &self_tx, &bp_genres, bp_idx, &bp_kind, &mut bp_tracks, &mut bp_fetch_seq);
                         }
@@ -3902,6 +4205,7 @@ async fn worker(
                     Cmd::BpSetMode(kind) => {
                         bp_kind = kind;
                         bp_loaded = true;
+                        bp_fit_kind(&weak, &bp_genres, bp_idx, &mut bp_kind);
                         set_bp_kind(&weak, bp_kind.clone());
                         drop_selection(&weak, SEL_BEATPORT, &mut selected, &mut sel_anchor, &mut sel_scope);
                         bp_fetch(&weak, &self_tx, &bp_genres, bp_idx, &bp_kind, &mut bp_tracks, &mut bp_fetch_seq);
@@ -4181,7 +4485,13 @@ async fn worker(
                                     push_bp_rows(&weak, build_bp_rows(&t));
                                     let n = t.len();
                                     bp_tracks = t;
-                                    set_bp_status(&weak, lightify_i18n::trn!("{n} tracks \u{2014} {} {}", "{n} tracks \u{2014} {} {}", n, label, chart));
+                                    let slug = bp_genres.get(genre).map(|(_, s)| s.as_str()).unwrap_or_default();
+                                    let mut line = lightify_i18n::trn!("{n} tracks \u{2014} {} {}", "{n} tracks \u{2014} {} {}", n, label, chart);
+                                    if let Some(days) = lightify_core::beatport::chart_stale_days(slug, &kind) {
+                                        line.push_str(" \u{2022} ");
+                                        line.push_str(&lightify_i18n::trn!("not updated for {n} day", "not updated for {n} days", days));
+                                    }
+                                    set_bp_status(&weak, line);
                                 }
                                 Err(e) => {
                                     bp_tracks.clear();
@@ -4189,19 +4499,6 @@ async fn worker(
                                     set_bp_status(&weak, e);
                                 }
                             }
-                        }
-                    }
-                    Cmd::BpOpenExternal => {
-                        let slug = bp_genres.get(bp_idx).map(|(_, s)| s.clone()).unwrap_or_default();
-                        match lightify_core::beatport::chart_url(&slug, &bp_kind) {
-                            Ok(url) => {
-                                if open_url(&url) {
-                                    set_bp_status(&weak, tr!("Opened the chart in your browser"));
-                                } else {
-                                    set_bp_status(&weak, tr!("Open this in your browser: {}", url));
-                                }
-                            }
-                            Err(e) => set_bp_status(&weak, e),
                         }
                     }
                     Cmd::BpMatched { seq_id, tracks: found, next_index, done, error } => {
@@ -4301,9 +4598,9 @@ async fn worker(
                         }
                         push_outputs(&weak);
                         // Downloader: the path comes straight off the shared config
-                        // (no bridge needed); the account state does need the bridge,
-                        // so it is fetched in the background — the panel must open
-                        // instantly even on a cold bridge start.
+                        // (no bridge needed); the account state is asked of a bridge
+                        // that is already up, in the background, and never starts one
+                        // (`downloader::status_if_running`).
                         let dl_path = downloader::download_path();
                         let _ = weak.upgrade_in_event_loop(move |app| {
                             app.set_settings_download_path(dl_path.into());
@@ -4411,7 +4708,8 @@ async fn worker(
                                     } else {
                                         !session.is_track_saved(&id).await.unwrap_or(true)
                                     };
-                                    search_track_menu(index, &uri, &id, show_like)
+                                    let t = search_results.tracks.iter().find(|t| t.uri == uri);
+                                    search_track_menu(index, &uri, &id, show_like, t)
                                 }
                                 Some(SearchAction::Playlist { .. }) => search_playlist_menu(index),
                                 Some(SearchAction::Album { .. }) => search_album_menu(index),
@@ -4419,7 +4717,10 @@ async fn worker(
                                 Some(SearchAction::Header { .. } | SearchAction::Recent(_) | SearchAction::ClearRecents) | None => Vec::new(),
                             },
                             3 if in_selection => beatport_selection_menu(selected.len()),
-                            3 => beatport_row_menu(index),
+                            3 => {
+                                let matched = bp_tracks.get(index).and_then(|t| lightify_core::beatport_cached_track(&t.name, &t.artists));
+                                beatport_row_menu(index, matched.as_ref())
+                            }
                             4 if in_selection => {
                                 if sidebar_mode == 1 {
                                     selection_menu(selected.len())
@@ -4457,6 +4758,47 @@ async fn worker(
                             11 => vec![CtxItem::new(tr!("ASCII lava screensaver"), Cmd::LavaSaver)],
                             _ => Vec::new(),
                         };
+                        // "Add to playlist…" for the song(s) the menu is about, and "Remove
+                        // from playlist" in an open list this account can change.
+                        let mut items = items;
+                        let mut pick: Vec<String> = match kind {
+                            1 | 2 | 4 | 5 if in_selection => scoped_selection_uris(
+                                sel_scope, &selected, &trk_view, &tracks, &search_actions, &sidebar_tracks, &s_tracks, false,
+                            ),
+                            1 => trk_view.get(index).and_then(|&k| tracks.get(k)).map(|t| vec![t.uri.clone()]).unwrap_or_default(),
+                            2 => match search_actions.get(index) {
+                                Some(SearchAction::Track { uri, .. }) => vec![uri.clone()],
+                                _ => Vec::new(),
+                            },
+                            3 if !in_selection => bp_tracks
+                                .get(index)
+                                .and_then(|t| lightify_core::beatport_cached_track(&t.name, &t.artists))
+                                .map(|t| vec![t.uri])
+                                .unwrap_or_default(),
+                            4 if sidebar_mode == 1 || sidebar_mode == 2 => sidebar_tracks.get(index).map(|t| vec![t.uri.clone()]).unwrap_or_default(),
+                            5 => s_tracks.get(index).map(|t| vec![t.uri.clone()]).unwrap_or_default(),
+                            6 => last.as_ref().and_then(|p| p.track.as_ref()).map(|t| vec![t.uri.clone()]).unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                        pick.retain(|u| u.starts_with("spotify:track:") || u.starts_with("spotify:episode:"));
+                        if !items.is_empty() && !pick.is_empty() {
+                            let at = items.len().min(2);
+                            items.insert(at, CtxItem::new(tr!("Add to playlist\u{2026}"), Cmd::PickPlaylist(pick.clone())));
+                            if kind == 1 && drilled {
+                                let me = session.user_id().to_string();
+                                if let Some(p) = drill_src.as_deref().and_then(|id| playlists.iter().find(|p| p.id == id)).filter(|p| p.editable_by(&me)) {
+                                    let n = pick.len();
+                                    items.push(CtxItem::danger(
+                                        if n > 1 { lightify_i18n::trn!("Remove {n} from playlist", "Remove {n} from playlist", n) } else { tr!("Remove from playlist") },
+                                        Cmd::RemoveFromPlaylist { id: p.id.clone(), uris: pick.clone() },
+                                    ));
+                                }
+                            }
+                        }
+                        // Library rows: an empty playlist from anywhere in the list.
+                        if kind == 0 {
+                            items.push(CtxItem::new(tr!("New playlist"), Cmd::NewPlaylistWith(Vec::new())));
+                        }
                         // Menu actions run later (after `RunContext` re-queues them), so
                         // each carries the list version the menu was built from.
                         let items: Vec<CtxItem> = if (0..LIST_SURFACES as i32).contains(&kind) && kind != 6 {
@@ -5251,6 +5593,125 @@ async fn worker(
                             }
                         }
                     }
+                    Cmd::NewPlaylistWith(_) => {
+                        // Named from the prompt; the songs were picked when it opened.
+                        let uris = named_uris.take().unwrap_or_default();
+                        let name = named.clone().unwrap_or_else(|| timestamped_playlist_name(&tr!("Playlist")));
+                        match session.create_playlist(&name, &uris).await {
+                            Ok(pl) => {
+                                set_status(&weak, tr!("Created: {}", pl.name));
+                                if let Ok(p) = session.playlists().await {
+                                    playlists = p;
+                                    remember_library(&playlists);
+                                    thumbs::request(&weak, &playlists);
+                                    pl_view = sort_playlist_view(&playlists, &lib_mode, &lib_dir);
+                                    push_rows(&weak, build_rows(&playlists, &pl_view, &presence.source, presence.playing));
+                                }
+                            }
+                            Err(e) => set_status(&weak, tr!("Create playlist \u{2014} {}", e)),
+                        }
+                    }
+                    Cmd::PickPlaylist(uris) => {
+                        let me = session.user_id().to_string();
+                        let mut items = vec![CtxItem::new(tr!("New playlist\u{2026}"), Cmd::NewPlaylistWith(uris.clone()))];
+                        // In the library's own order, the list open first-hand left out
+                        // only when every song is from it (adding them back is a copy).
+                        for &k in &pl_view {
+                            let Some(p) = playlists.get(k) else { continue };
+                            if !p.editable_by(&me) {
+                                continue;
+                            }
+                            items.push(CtxItem::new(
+                                p.name.clone(),
+                                Cmd::AddToPlaylist { id: p.id.clone(), name: p.name.clone(), uris: uris.clone() },
+                            ));
+                        }
+                        if items.len() == 1 {
+                            items.push(CtxItem::muted(tr!("No playlists of yours yet"), NO_OWN_PLAYLISTS_NOTE));
+                        }
+                        ctx_actions = push_context(&weak, items);
+                    }
+                    Cmd::DropOnPlaylist { kind, index, row } => {
+                        let me = session.user_id().to_string();
+                        // A row inside a multi-row selection carries the selection.
+                        let in_selection = sel_scope == kind
+                            && selected.len() > 1
+                            && sel_key(kind, index, &trk_view).is_some_and(|k| selected.contains(&k));
+                        let mut uris: Vec<String> = match kind {
+                            4 if in_selection => scoped_selection_uris(
+                                sel_scope, &selected, &trk_view, &tracks, &search_actions, &sidebar_tracks, &s_tracks, false,
+                            ),
+                            4 => sidebar_tracks.get(index).map(|t| vec![t.uri.clone()]).unwrap_or_default(),
+                            6 => last.as_ref().and_then(|p| p.track.as_ref()).map(|t| vec![t.uri.clone()]).unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                        uris.retain(|u| u.starts_with("spotify:track:") || u.starts_with("spotify:episode:"));
+                        match pl_view.get(row.wrapping_sub(1)).and_then(|&k| playlists.get(k)) {
+                            Some(p) if p.editable_by(&me) => {
+                                let _ = self_tx.send(Cmd::AddToPlaylist { id: p.id.clone(), name: p.name.clone(), uris });
+                            }
+                            Some(p) => set_status(&weak, tr!("\u{201c}{}\u{201d} isn\u{2019}t yours to change", p.name)),
+                            // Liked Songs: the drop saves them.
+                            None if row == 0 => {
+                                let ids: Vec<String> = uris.iter().filter_map(|u| u.strip_prefix("spotify:track:")).map(str::to_string).collect();
+                                let mut saved = 0;
+                                for id in &ids {
+                                    match session.set_track_saved(id, true).await {
+                                        Ok(()) => saved += 1,
+                                        Err(e) => {
+                                            set_status(&weak, e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if saved > 0 {
+                                    set_status(&weak, lightify_i18n::trn!("Saved {n} song to Liked Songs", "Saved {n} songs to Liked Songs", saved));
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    Cmd::AddToPlaylist { id, name, uris } => {
+                        if uris.is_empty() {
+                            set_status(&weak, tr!("Nothing to add"));
+                        } else {
+                            match session.add_to_playlist(&id, &uris).await {
+                                Ok(n) => {
+                                    set_status(&weak, lightify_i18n::trn!("Added {n} song to \u{201c}{0}\u{201d}", "Added {n} songs to \u{201c}{0}\u{201d}", n, name));
+                                    // The row's count follows without a library re-read.
+                                    if let Some(p) = playlists.iter_mut().find(|p| p.id == id) {
+                                        p.tracks = p.tracks.saturating_add(n as u32);
+                                    }
+                                    push_rows(&weak, build_rows(&playlists, &pl_view, &presence.source, presence.playing));
+                                }
+                                Err(e) => set_status(&weak, tr!("Add to playlist \u{2014} {}", e)),
+                            }
+                        }
+                    }
+                    Cmd::RemoveFromPlaylist { id, uris } => {
+                        match session.remove_from_playlist(&id, &uris).await {
+                            Ok(()) => {
+                                let gone: std::collections::HashSet<&String> = uris.iter().collect();
+                                let n = uris.len();
+                                set_status(&weak, lightify_i18n::trn!("Removed {n} song from the playlist", "Removed {n} songs from the playlist", n));
+                                // The open list loses them in place (same order, same scroll).
+                                if drilled && drill_src.as_deref() == Some(id.as_str()) {
+                                    let before = tracks.len();
+                                    tracks.retain(|t| !gone.contains(&t.uri));
+                                    drop_selection(&weak, SEL_TRACKS, &mut selected, &mut sel_anchor, &mut sel_scope);
+                                    trk_view = sort_track_view(&tracks, &trk_mode, &trk_dir);
+                                    push_tracks(&weak, &tracks, &trk_view);
+                                    let p = presence.clone();
+                                    let _ = weak.upgrade_in_event_loop(move |app| apply_presence(&app, &p));
+                                    if let Some(p) = playlists.iter_mut().find(|p| p.id == id) {
+                                        p.tracks = p.tracks.saturating_sub((before - tracks.len()) as u32);
+                                    }
+                                    push_rows(&weak, build_rows(&playlists, &pl_view, &presence.source, presence.playing));
+                                }
+                            }
+                            Err(e) => set_status(&weak, tr!("Remove from playlist \u{2014} {}", e)),
+                        }
+                    }
                     Cmd::CreatePlaylistFromSelection => {
                         // Unlike Play/Queue this keeps unplayable rows: the host only
                         // drops them for playback, not for a saved playlist. Named from
@@ -5766,6 +6227,86 @@ async fn worker(
                         // An answer to a station the user has since abandoned (see
                         // `STATION_EPOCH`): queueing it now would put the OLD station's
                         // tracks in front of whatever they moved on to.
+                        engine::Event::TrackMeta { seq, tracks } => {
+                            // A station's songs, named: they become the QUEUE panel's list
+                            // (hand-queued songs first, as they will play) while playback is
+                            // still on the song the station follows, or already in it.
+                            let playing = last.as_ref().and_then(|p| p.track.as_ref()).map(|t| t.uri.clone()).unwrap_or_default();
+                            if let Some((_, cur, hand)) = station_meta.take_if(|(s, ..)| *s == seq) {
+                                let in_it = playing.is_empty() || playing == cur || tracks.iter().any(|t| t.uri == playing);
+                                // With shuffle on the engine shuffled the station, so the
+                                // order asked for is not the order it plays: the panel
+                                // reads the device's own queue instead (as for any
+                                // shuffled play), and a QUEUE jump skips inside it.
+                                let shuffled = last.as_ref().is_some_and(|p| p.shuffle_state);
+                                if in_it && shuffled {
+                                    queue_mirror = None;
+                                    persist_mirror(&queue_mirror);
+                                    sidebar_generation += 1;
+                                    if sidebar_mode == 1 {
+                                        spawn_delayed_queue_refresh(&self_tx);
+                                    }
+                                } else if in_it && !tracks.is_empty() {
+                                    let queued = hand.len();
+                                    let mut m = QueueMirror::new(cur, hand.into_iter().chain(tracks).collect());
+                                    m.queued = queued;
+                                    m.engine_list = true;
+                                    if !playing.is_empty() {
+                                        m.advance(&playing);
+                                    }
+                                    sidebar_tracks = m.upcoming.clone();
+                                    queue_mirror = Some(m);
+                                    persist_mirror(&queue_mirror);
+                                    sidebar_generation += 1;
+                                    if sidebar_mode == 1 {
+                                        let pid = current_id(&last);
+                                        set_sidebar(&weak, 1, build_side_rows(&sidebar_tracks, &pid, false), tr!("No queued tracks"));
+                                    }
+                                }
+                            }
+                        }
+                        engine::Event::ArtistInfo { seq, .. } if seq >= 1 << 40 => {
+                            if let engine::Event::ArtistInfo { info, artist_id, .. } = ev {
+                                info_artist_for.remove(&seq);
+                                if info_cache_related.len() >= INFO_CACHE_MAX {
+                                    info_cache_related.clear();
+                                }
+                                info_cache_related.insert(artist_id, info.related.clone());
+                                if info_open && seq == info_seq {
+                                    info_related = info.related;
+                                    push_info(&weak, &last, info_subject.as_ref(), &playlists, &info_next(&queue_mirror, sidebar_mode, &sidebar_tracks), info_details.as_ref(), &info_related);
+                                }
+                            }
+                        }
+                        engine::Event::TrackInfo { seq, info, uri } => {
+                            if info_cache_details.len() >= INFO_CACHE_MAX {
+                                info_cache_details.clear();
+                            }
+                            info_cache_details.insert(uri, info.clone());
+                            if info_open && seq == info_seq {
+                                info_details = Some(info);
+                                push_info(&weak, &last, info_subject.as_ref(), &playlists, &info_next(&queue_mirror, sidebar_mode, &sidebar_tracks), info_details.as_ref(), &info_related);
+                            }
+                        }
+                        engine::Event::ArtistInfo { seq, artist_id, info } => {
+                            // Only for the artist page still open: a slow answer must not
+                            // land on the next artist or on an album opened since.
+                            let open = artist_page.as_ref().is_some_and(|(s, a)| *s == seq && *a == artist_id)
+                                && s_pager.source == PagerSource::Artist(artist_id.clone());
+                            if open {
+                                artist_related = info.related.clone();
+                                push_artist_extras(&weak, &info.related, &info.portrait);
+                                if !info.top.is_empty() {
+                                    // Their most played songs head the list, then the
+                                    // discography (later pages skip songs already listed).
+                                    drop_selection(&weak, SEL_SEARCH_DRILL, &mut selected, &mut sel_anchor, &mut sel_scope);
+                                    let mut merged = info.top.clone();
+                                    lightify_core::append_new_songs(&mut merged, std::mem::take(&mut s_tracks));
+                                    s_tracks = merged;
+                                    push_search_tracks(&weak, &s_tracks);
+                                }
+                            }
+                        }
                         engine::Event::StationTracks { seq, .. } if !station_epoch_is_current(seq) => {
                             set_status(&weak, tr!("Ignored a station that was no longer wanted"));
                         }
@@ -5780,6 +6321,7 @@ async fn worker(
                                 // Appended to the song's own list, so it is just "what
                                 // comes next": Clear, Next and a new play all treat it
                                 // like any list, and there is no radio lane to end.
+                                station_meta = request_station_meta(&mut station_meta_seq, &anchor, Vec::new(), &picked);
                                 engine::send(
                                     &serde_json::json!({ "cmd": "appendtracks", "anchor": anchor, "uris": picked }).to_string(),
                                 );
@@ -5871,6 +6413,14 @@ async fn worker(
                                             .unwrap_or_default();
                                         let upcoming: Vec<String> = hand.iter().chain(picked.iter()).cloned().collect();
                                         save_queue_marked(&current, &upcoming, Some(hand.len()));
+                                        // The panel's list comes from the engine's metadata
+                                        // (`Event::TrackMeta`), not from Spotify's queue read,
+                                        // which lags behind the device and fails under 429s.
+                                        let hand_tracks: Vec<Track> = queue_mirror
+                                            .as_ref()
+                                            .map(|m| m.upcoming[..m.queued.min(m.upcoming.len())].to_vec())
+                                            .unwrap_or_default();
+                                        station_meta = request_station_meta(&mut station_meta_seq, &current, hand_tracks, &picked);
                                         queue_mirror = None;
                                         sidebar_generation += 1;
                                         if sidebar_mode == 1 {
@@ -5902,6 +6452,7 @@ async fn worker(
                                     // *before* this station doesn't linger.
                                     queue_mirror = None;
                                     save_queue(&picked[0], &picked[1..]);
+                                    station_meta = request_station_meta(&mut station_meta_seq, &picked[0], Vec::new(), &picked[1..]);
                                 }
                                 settle_refresh(&weak, &mut session, &mut last, &mut last_art, &mut liked).await;
                             }
@@ -6072,6 +6623,56 @@ async fn worker(
         // Keep the "playing here" marks current. Cheap: rows are only touched when the
         // active source, the loaded track, or the play/pause state actually changed.
         sync_presence(&weak, &last, &launched_src, &mut presence);
+        // The info page follows the song and what plays next while it is open.
+        if info_open {
+            let subject = info_subject.clone().or_else(|| last.as_ref().and_then(|p| p.track.clone()));
+            let uri = subject.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
+            let next = info_next(&queue_mirror, sidebar_mode, &sidebar_tracks);
+            let sig = format!("{uri}|{}", next.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>().join(","));
+            if sig != info_sig {
+                let new_song = !info_sig.starts_with(&format!("{uri}|"));
+                info_sig = sig;
+                if new_song {
+                    // What this run already knows shows at once; only the rest is asked.
+                    info_details = info_cache_details.get(&uri).cloned();
+                    let artist = subject.as_ref().and_then(|t| t.artist_ids.first().cloned());
+                    info_related = artist.as_ref().and_then(|a| info_cache_related.get(a).cloned()).unwrap_or_default();
+                    if !uri.is_empty() && engine::running() {
+                        info_seq += 1;
+                        if info_details.is_none() {
+                            engine::send(&serde_json::json!({ "cmd": "trackinfo", "uri": uri, "seq": info_seq }).to_string());
+                        }
+                        if let Some(a) = artist.filter(|a| !info_cache_related.contains_key(a)) {
+                            // Not asked twice while an answer for it is on the way.
+                            if !info_artist_for.values().any(|x| *x == a) {
+                                info_artist_for.insert(info_seq, a.clone());
+                                engine::send(&serde_json::json!({ "cmd": "artistinfo", "artist_id": a, "seq": info_seq }).to_string());
+                            }
+                        }
+                        // The song after this one, ahead of time, so the page has it the
+                        // moment playback moves on (answers land in the caches only:
+                        // their seq is never the page's).
+                        if info_subject.is_none() {
+                            if let Some(n) = next.first().filter(|n| !n.uri.is_empty()) {
+                                // A seq space of its own (from 1 << 41): never the page's.
+                                info_prefetch_seq += 1;
+                                if !info_cache_details.contains_key(&n.uri) {
+                                    engine::send(&serde_json::json!({ "cmd": "trackinfo", "uri": n.uri, "seq": info_prefetch_seq }).to_string());
+                                }
+                                if let Some(a) = n.artist_ids.first().filter(|a| !info_cache_related.contains_key(*a) && !info_artist_for.values().any(|x| x == *a)) {
+                                    info_artist_for.insert(info_prefetch_seq, a.clone());
+                                    engine::send(&serde_json::json!({ "cmd": "artistinfo", "artist_id": a, "seq": info_prefetch_seq }).to_string());
+                                }
+                            }
+                        }
+                    }
+                    if info_artist_for.len() > 32 {
+                        info_artist_for.clear();
+                    }
+                }
+                push_info(&weak, &last, info_subject.as_ref(), &playlists, &next, info_details.as_ref(), &info_related);
+            }
+        }
         // A multi-selection is row indices, so once its list's rows change underneath
         // it (the queue panel advancing, a new search page, a chart swap) it points at
         // other rows. Drop it rather than let "Play N selected" act on those. The track
@@ -6106,7 +6707,8 @@ fn sync_presence(
         .and_then(|p| p.track.as_ref())
         .map(|t| t.uri.clone())
         .unwrap_or_default();
-    let next = Presence { source: id, track_uri: uri, playing };
+    let context_uri = last.as_ref().and_then(|p| p.context_uri.clone()).unwrap_or_default();
+    let next = Presence { source: id, track_uri: uri, playing, context_uri };
     if next == *cache {
         return;
     }
@@ -6120,11 +6722,92 @@ struct Presence {
     source: String,    // "liked" or a playlist id ("" = nothing)
     track_uri: String, // the loaded track's uri ("" = nothing)
     playing: bool,     // false = the source/track is loaded but paused
+    /// The playing context as Spotify reports it (`spotify:playlist:…`, `spotify:album:…`),
+    /// for the search tab's playlist and album hits.
+    context_uri: String,
+}
+
+thread_local! {
+    /// UI thread: the marks last applied, so rows pushed later (a new search, a search
+    /// drill-in page, a Beatport chart) arrive already marked instead of waiting for the
+    /// next change of track (BUGS: presence missing on searched items and the chart).
+    static PRESENCE_NOW: std::cell::RefCell<Presence> = std::cell::RefCell::new(Presence::default());
+}
+
+impl Presence {
+    /// The loaded track, by uri.
+    fn track(&self, uri: &str) -> (bool, bool) {
+        let active = !self.track_uri.is_empty() && uri == self.track_uri;
+        (active, active && self.playing)
+    }
+
+    /// A search hit: a song by its uri, a playlist or album by the playing context.
+    fn hit(&self, kind: &str, uri: &str) -> (bool, bool) {
+        if uri.is_empty() {
+            return (false, false);
+        }
+        match kind {
+            "track" => self.track(uri),
+            "playlist" | "album" => {
+                let active = !self.context_uri.is_empty() && uri == self.context_uri;
+                (active, active && self.playing)
+            }
+            _ => (false, false),
+        }
+    }
+}
+
+/// Mark search rows against the current presence (UI thread). A Top-result card
+/// carries its own kind in `meta`.
+fn mark_search_rows(rows: &mut [SearchRow]) {
+    PRESENCE_NOW.with(|p| {
+        let p = p.borrow();
+        for r in rows.iter_mut() {
+            let kind = if r.kind == "top" { r.meta.to_string() } else { r.kind.to_string() };
+            (r.active, r.playing) = p.hit(&kind, &r.uri);
+        }
+    });
+}
+
+fn mark_trk_rows(rows: &mut [Trk]) {
+    PRESENCE_NOW.with(|p| {
+        let p = p.borrow();
+        for t in rows.iter_mut() {
+            (t.active, t.playing) = p.track(&t.uri);
+        }
+    });
+}
+
+fn mark_bp_rows(rows: &mut [BpItem]) {
+    PRESENCE_NOW.with(|p| {
+        let p = p.borrow();
+        for r in rows.iter_mut() {
+            (r.active, r.playing) = p.track(&r.uri);
+        }
+    });
+}
+
+/// Re-mark a live model in place (so it keeps its scroll position).
+fn remark_model<T: Clone + PartialEq + 'static>(model: slint::ModelRc<T>, mark: impl Fn(&mut [T])) {
+    if let Some(vm) = model.as_any().downcast_ref::<slint::VecModel<T>>() {
+        for i in 0..vm.row_count() {
+            let Some(old) = vm.row_data(i) else { continue };
+            let mut row = [old.clone()];
+            mark(&mut row);
+            if row[0] != old {
+                vm.set_row_data(i, row[0].clone());
+            }
+        }
+    }
 }
 
 /// Apply `p` to the two live row models (UI thread). Split out from `sync_presence`
 /// so `--selftest-presence` can drive it without an event loop.
 fn apply_presence(app: &MainWindow, p: &Presence) {
+    PRESENCE_NOW.with(|now| *now.borrow_mut() = p.clone());
+    remark_model(app.get_search_tracks(), mark_trk_rows);
+    remark_model(app.get_search_results(), mark_search_rows);
+    remark_model(app.get_bp_rows(), mark_bp_rows);
     let rows = app.get_playlists();
     if let Some(vm) = rows.as_any().downcast_ref::<slint::VecModel<Row>>() {
         for i in 0..vm.row_count() {
@@ -6568,7 +7251,7 @@ async fn selftest_bp_chart() {
     if let Err(e) = session.ensure_fresh().await {
         return println!("  session: {e}\nFAIL");
     }
-    let chart = match session.beatport_chart("", "tracks").await {
+    let chart = match session.beatport_chart("tech-house/11", "tracks").await {
         Ok(t) if t.len() >= 15 => t.into_iter().take(15).collect::<Vec<_>>(),
         Ok(t) => return println!("  chart: only {} rows\nFAIL", t.len()),
         Err(e) => return println!("  chart: {e}\nFAIL"),
@@ -8294,6 +8977,7 @@ fn selftest_paging() {
             selected: false,
             art: Default::default(),
             meta: Default::default(),
+            ..Default::default()
         })
         .collect();
     app.set_search_results(slint::ModelRc::from(Rc::new(slint::VecModel::from(hits))));
@@ -8317,6 +9001,79 @@ fn selftest_paging() {
     } else {
         println!("FAIL ({}): {}", fails.len(), fails.join(" | "));
     }
+}
+
+/// The info page opens from a click on the song title, with real pointer events, and
+/// the chevron closes it. Prints where the title is and what the click hit.
+fn selftest_info() {
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
+    use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
+    use slint::LogicalPosition;
+    use std::cell::RefCell;
+    const W: u32 = 980;
+    const H: u32 = 660;
+    struct ShotPlatform {
+        window: Rc<MinimalSoftwareWindow>,
+    }
+    impl Platform for ShotPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.window.clone())
+        }
+    }
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    if slint::platform::set_platform(Box::new(ShotPlatform { window: window.clone() })).is_err() {
+        println!("FAIL: could not install the headless platform");
+        return;
+    }
+    let Ok(app) = MainWindow::new() else { return println!("FAIL: window") };
+    window.set_size(slint::PhysicalSize::new(W, H));
+    app.global::<Motion>().set_slide(0);
+    app.set_track_name("Kinda Paranoid".into());
+    app.set_track_artist("Soudiere".into());
+    let opened = Rc::new(RefCell::new(Vec::<bool>::new()));
+    {
+        let opened = Rc::clone(&opened);
+        app.on_info_opened(move |o| opened.borrow_mut().push(o));
+    }
+    let mut buffer = vec![Rgb565Pixel(0); (W * H) as usize];
+    let win = window.window();
+    let mut click = |at: (f32, f32)| {
+        window.request_redraw();
+        window.draw_if_needed(|r| {
+            r.render(&mut buffer, W as usize);
+        });
+        let pos = LogicalPosition::new(at.0, at.1);
+        win.dispatch_event(WindowEvent::PointerMoved { position: pos });
+        win.dispatch_event(WindowEvent::PointerPressed { position: pos, button: PointerEventButton::Left });
+        win.dispatch_event(WindowEvent::PointerReleased { position: pos, button: PointerEventButton::Left });
+    };
+    let mut ok = true;
+    // The title row of a 980x660 window (`--shot-live`: "Kinda Paranoid" at y 353).
+    for y in [345.0f32, 353.0, 360.0] {
+        click((634.0, y));
+        let hit = app.get_info_open();
+        println!("  click title at y {y}: info-open {hit}");
+        if hit {
+            break;
+        }
+    }
+    ok &= app.get_info_open() && opened.borrow().first() == Some(&true);
+    // The chevron (top left of the page) closes it.
+    click((328.0, 65.0));
+    let closed = !app.get_info_open() && opened.borrow().last() == Some(&false);
+    println!("  chevron closes it: {closed}");
+    ok &= closed;
+    // The artist line under the title opens it too ("Soudiere" at y 377).
+    for y in [372.0f32, 377.0, 382.0] {
+        click((634.0, y));
+        if app.get_info_open() {
+            break;
+        }
+    }
+    let by_artist = app.get_info_open();
+    println!("  click artist line: info-open {by_artist}");
+    ok &= by_artist;
+    println!("{}", if ok { "PASS" } else { "FAIL" });
 }
 
 /// Click-to-dismiss on the now-playing pane, driven with real pointer events.
@@ -8950,6 +9707,7 @@ fn selftest_local_hold() {
             time: "3:00".into(),
             playing: false,
             selected: false,
+            liked: false,
         })
         .collect();
     app.set_local_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
@@ -9228,6 +9986,7 @@ fn selftest_local_hold() {
                     time: "3:00".into(),
                     playing: false,
                     selected: sel && i == 2,
+                    liked: false,
                 })
                 .collect::<Vec<_>>(),
         )))
@@ -9415,8 +10174,8 @@ fn selftest_menus() {
     };
 
     let playlists = vec![
-        lightify_core::Playlist { id: "pl1".into(), name: "Deep Focus".into(), tracks: 3, owner: "Jon".into(), uri: "spotify:playlist:pl1".into(), image: String::new() },
-        lightify_core::Playlist { id: "pl2".into(), name: "Techno Bunker".into(), tracks: 2, owner: "Jon".into(), uri: "spotify:playlist:pl2".into(), image: String::new() },
+        lightify_core::Playlist { id: "pl1".into(), name: "Deep Focus".into(), tracks: 3, owner: "Jon".into(), uri: "spotify:playlist:pl1".into(), image: String::new(), owner_id: "jon".into(), collaborative: false },
+        lightify_core::Playlist { id: "pl2".into(), name: "Techno Bunker".into(), tracks: 2, owner: "Jon".into(), uri: "spotify:playlist:pl2".into(), image: String::new(), owner_id: "jon".into(), collaborative: false },
     ];
     let track = Track {
         id: "t1".into(),
@@ -10228,8 +10987,8 @@ fn selftest_presence() {
         }
     };
     let playlists = vec![
-        lightify_core::Playlist { id: "pl1".into(), name: "Deep Focus".into(), tracks: 3, owner: "Jon".into(), uri: "spotify:playlist:pl1".into(), image: String::new() },
-        lightify_core::Playlist { id: "pl2".into(), name: "Techno Bunker".into(), tracks: 2, owner: "Jon".into(), uri: "spotify:playlist:pl2".into(), image: String::new() },
+        lightify_core::Playlist { id: "pl1".into(), name: "Deep Focus".into(), tracks: 3, owner: "Jon".into(), uri: "spotify:playlist:pl1".into(), image: String::new(), owner_id: "jon".into(), collaborative: false },
+        lightify_core::Playlist { id: "pl2".into(), name: "Techno Bunker".into(), tracks: 2, owner: "Jon".into(), uri: "spotify:playlist:pl2".into(), image: String::new(), owner_id: "jon".into(), collaborative: false },
     ];
     let mk = |uri: &str, name: &str| Track {
         id: name.into(),
@@ -10267,9 +11026,9 @@ fn selftest_presence() {
 
     // (label, presence, expected row index that is active, expected `playing`)
     let cases: Vec<(&str, Presence, Option<usize>, Option<usize>, bool)> = vec![
-        ("playing pl2 / track t2", Presence { source: "pl2".into(), track_uri: "spotify:track:t2".into(), playing: true }, Some(2), Some(1), true),
-        ("paused pl2 / track t2", Presence { source: "pl2".into(), track_uri: "spotify:track:t2".into(), playing: false }, Some(2), Some(1), false),
-        ("playing Liked / track t1", Presence { source: LIKED_SOURCE.into(), track_uri: "spotify:track:t1".into(), playing: true }, Some(0), Some(0), true),
+        ("playing pl2 / track t2", Presence { source: "pl2".into(), track_uri: "spotify:track:t2".into(), playing: true, context_uri: String::new() }, Some(2), Some(1), true),
+        ("paused pl2 / track t2", Presence { source: "pl2".into(), track_uri: "spotify:track:t2".into(), playing: false, context_uri: String::new() }, Some(2), Some(1), false),
+        ("playing Liked / track t1", Presence { source: LIKED_SOURCE.into(), track_uri: "spotify:track:t1".into(), playing: true, context_uri: String::new() }, Some(0), Some(0), true),
         ("nothing playing", Presence::default(), None, None, false),
     ];
 
@@ -10301,6 +11060,59 @@ fn selftest_presence() {
             if pass { "OK" } else { "FAIL" }
         );
     }
+    // The search tab and the Beatport chart (2026-12-05): their rows were never marked.
+    let hit = |kind: &str, name: &str, uri: &str| SearchRow { name: name.into(), kind: kind.into(), uri: uri.into(), ..Default::default() };
+    app.set_search_results(slint::ModelRc::from(Rc::new(slint::VecModel::from(vec![
+        hit("track", "Two", "spotify:track:t2"),
+        hit("playlist", "Techno Bunker", "spotify:playlist:pl2"),
+        hit("album", "An Album", "spotify:album:al1"),
+        SearchRow { meta: "album".into(), ..hit("top", "An Album", "spotify:album:al1") },
+    ]))));
+    app.set_search_tracks(slint::ModelRc::from(Rc::new(slint::VecModel::from(vec![
+        Trk { uri: "spotify:track:t1".into(), name: "One".into(), playable: true, ..Default::default() },
+        Trk { uri: "spotify:track:t2".into(), name: "Two".into(), playable: true, ..Default::default() },
+    ]))));
+    app.set_bp_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(vec![
+        BpItem { title: "1. Two".into(), uri: "spotify:track:t2".into(), ..Default::default() },
+        BpItem { title: "2. Unmatched".into(), ..Default::default() },
+    ]))));
+    let marks = |app: &MainWindow| -> (Vec<(bool, bool)>, Vec<(bool, bool)>, Vec<(bool, bool)>) {
+        (
+            app.get_search_results().iter().map(|r| (r.active, r.playing)).collect(),
+            app.get_search_tracks().iter().map(|t| (t.active, t.playing)).collect(),
+            app.get_bp_rows().iter().map(|r| (r.active, r.playing)).collect(),
+        )
+    };
+    let search_cases: Vec<(&str, Presence, (Vec<(bool, bool)>, Vec<(bool, bool)>, Vec<(bool, bool)>))> = vec![
+        (
+            "song t2 in playlist pl2",
+            Presence { source: "pl2".into(), track_uri: "spotify:track:t2".into(), playing: true, context_uri: "spotify:playlist:pl2".into() },
+            (vec![(true, true), (true, true), (false, false), (false, false)], vec![(false, false), (true, true)], vec![(true, true), (false, false)]),
+        ),
+        (
+            "album al1 paused",
+            Presence { source: String::new(), track_uri: "spotify:track:t1".into(), playing: false, context_uri: "spotify:album:al1".into() },
+            (vec![(false, false), (false, false), (true, false), (true, false)], vec![(true, false), (false, false)], vec![(false, false), (false, false)]),
+        ),
+        ("nothing", Presence::default(), (vec![(false, false); 4], vec![(false, false); 2], vec![(false, false); 2])),
+    ];
+    for (label, p, want) in search_cases {
+        apply_presence(&app, &p);
+        let got = marks(&app);
+        let pass = got == want;
+        ok &= pass;
+        println!("  {:<26} search/drill/chart {}", label, if pass { "OK" } else { "FAIL" });
+        if !pass {
+            println!("    got  {got:?}\n    want {want:?}");
+        }
+    }
+    // Rows pushed after the change arrive already marked.
+    apply_presence(&app, &Presence { track_uri: "spotify:track:t2".into(), playing: true, ..Default::default() });
+    let mut fresh = vec![hit("track", "Two", "spotify:track:t2")];
+    mark_search_rows(&mut fresh);
+    let pass = fresh[0].active && fresh[0].playing;
+    ok &= pass;
+    println!("  {:<26} {}", "new rows arrive marked", if pass { "OK" } else { "FAIL" });
     println!("{:-<72}", "");
     println!("{}", if ok { "PASS" } else { "FAIL" });
 }
@@ -10404,8 +11216,8 @@ async fn probe_beatport() {
         println!("AUTH ERROR: {e}");
         return;
     }
-    println!("scraping Beatport Overall Top 100…");
-    let chart = match s.beatport_chart("", "tracks").await {
+    println!("loading Beatport Tech House Top 100 (the overall chart has no source since 2026-11)…");
+    let chart = match s.beatport_chart("tech-house/11", "tracks").await {
         Ok(t) => t,
         Err(e) => {
             println!("CHART ERROR: {e}");
@@ -10618,6 +11430,10 @@ async fn show_track_extras(
         let saved = if tid.is_empty() { Ok(false) } else { session.is_track_saved(&tid).await };
         match saved {
             Ok(on) => {
+                // Local's rows for this song follow too (a like made on the phone, say).
+                if !tid.is_empty() {
+                    local_ui::note_liked(vec![(format!("spotify:track:{tid}"), on)]);
+                }
                 *liked = LikeState { id: tid, on, failed: None };
             }
             // Unknown, not "not liked": the heart shows empty for now and a later read
@@ -12788,6 +13604,8 @@ fn search_track_row(r: &SearchResults, t: &Track) -> (SearchRow, SearchAction) {
             selected: false,
             art: r.track_thumbs.get(&t.id).cloned().unwrap_or_default().into(),
             meta: if t.duration_ms > 0 { fmt_time(t.duration_ms).into() } else { Default::default() },
+            uri: t.uri.clone().into(),
+            ..Default::default()
         },
         SearchAction::Track { uri: t.uri.clone(), id: t.id.clone() },
     )
@@ -12807,6 +13625,8 @@ fn search_artist_row(a: &lightify_core::Artist) -> (SearchRow, SearchAction) {
             selected: false,
             art: a.thumb.clone().into(),
             meta: Default::default(),
+            uri: format!("spotify:artist:{}", a.id).into(),
+            ..Default::default()
         },
         SearchAction::Artist { id: a.id.clone(), name: a.name.clone() },
     )
@@ -12821,6 +13641,8 @@ fn search_album_row(a: &lightify_core::Album) -> (SearchRow, SearchAction) {
             selected: false,
             art: a.thumb.clone().into(),
             meta: Default::default(),
+            uri: if a.uri.is_empty() { format!("spotify:album:{}", a.id) } else { a.uri.clone() }.into(),
+            ..Default::default()
         },
         SearchAction::Album { id: a.id.clone(), uri: a.uri.clone(), name: a.name.clone() },
     )
@@ -12841,6 +13663,8 @@ fn search_playlist_row(p: &lightify_core::Playlist) -> (SearchRow, SearchAction)
             selected: false,
             art: p.image.clone().into(),
             meta: Default::default(),
+            uri: if p.uri.is_empty() { format!("spotify:playlist:{}", p.id) } else { p.uri.clone() }.into(),
+            ..Default::default()
         },
         SearchAction::Playlist { id: p.id.clone(), uri: p.uri.clone(), name: p.name.clone() },
     )
@@ -13007,6 +13831,7 @@ fn build_search(r: &SearchResults, filter: &str, q: &str) -> (Vec<SearchRow>, Ve
                     selected: false,
                     art: Default::default(),
                     meta: tr!("See all").into(),
+                    ..Default::default()
                 });
                 actions.push(SearchAction::Header { see_all: see_all.to_string() });
                 for (row, action) in items.into_iter().take(SEARCH_SECTION_ROWS) {
@@ -13076,6 +13901,7 @@ fn build_recents(list: &[String]) -> (Vec<SearchRow>, Vec<SearchAction>) {
         selected: false,
         art: Default::default(),
         meta: tr!("Clear").into(),
+        ..Default::default()
     });
     actions.push(SearchAction::ClearRecents);
     for q in list {
@@ -13086,6 +13912,7 @@ fn build_recents(list: &[String]) -> (Vec<SearchRow>, Vec<SearchAction>) {
             selected: false,
             art: Default::default(),
             meta: Default::default(),
+            ..Default::default()
         });
         actions.push(SearchAction::Recent(q.clone()));
     }
@@ -13108,6 +13935,8 @@ fn push_search(weak: &slint::Weak<MainWindow>, rows: Vec<SearchRow>) {
         // list keeps its scroll position instead of jumping back to the top. Rows are
         // compared without their selection marks: a selected row used to fail the
         // check, so with anything selected every page jumped the list to the top.
+        let mut rows = rows;
+        mark_search_rows(&mut rows);
         let cur = app.get_search_results();
         let art = app.get_search_art();
         let shown: Vec<SearchRow> = cur.iter().collect();
@@ -13145,6 +13974,128 @@ fn set_tab(weak: &slint::Weak<MainWindow>, tab: i32) {
 }
 
 // ── Sidebar (queue / recent) marshaling ──────────────────────────────────────
+
+/// The info page's UP NEXT: the first songs of the QUEUE list (the queue mirror, else the
+/// Spotify queue the panel read when it shows QUEUE).
+fn info_next(mirror: &Option<QueueMirror>, sidebar_mode: i32, sidebar_tracks: &[Track]) -> Vec<Track> {
+    // The whole QUEUE list (it scrolls), up to what the panel itself holds.
+    const INFO_NEXT: usize = 200;
+    match mirror {
+        Some(m) if !m.upcoming.is_empty() => m.upcoming.iter().take(INFO_NEXT).cloned().collect(),
+        _ if sidebar_mode == 1 => sidebar_tracks.iter().take(INFO_NEXT).cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// What the song plays from, named: a library playlist, the album, the artist, Liked
+/// Songs, a station. Empty when unknown (a plain list of songs).
+fn context_name(ctx: &str, t: &Track, playlists: &[lightify_core::Playlist]) -> String {
+    if let Some(id) = ctx.rsplit_once(":playlist:").map(|(_, id)| id) {
+        return playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| tr!("A playlist"));
+    }
+    if ctx.starts_with("spotify:album:") {
+        return t.album.clone();
+    }
+    if ctx.starts_with("spotify:artist:") {
+        return t.artists.clone();
+    }
+    if ctx.contains(":collection") {
+        return tr!("Liked Songs");
+    }
+    if ctx.starts_with("spotify:station:") {
+        return tr!("Station");
+    }
+    String::new()
+}
+
+/// The info page's rows, album line, fans-also-like strip and up next.
+fn info_rows(
+    t: &Track,
+    ctx: &str,
+    playlists: &[lightify_core::Playlist],
+    details: Option<&audio_engine::TrackDetails>,
+) -> (Vec<(String, String, bool)>, String) {
+    let mut rows: Vec<(String, String, bool)> = Vec::new();
+    if t.duration_ms > 0 {
+        rows.push((tr!("Length"), fmt_time(t.duration_ms), false));
+    }
+    let mut album_line = t.album.clone();
+    if let Some(d) = details {
+        if d.number > 0 {
+            let mut v = if d.album_tracks > 0 { tr!("{} of {}", d.number, d.album_tracks) } else { d.number.to_string() };
+            if d.discs > 1 && d.disc > 0 {
+                v = format!("{v} \u{00b7} {}", tr!("disc {}", d.disc));
+            }
+            rows.push((tr!("Album track"), v, false));
+        }
+        if !d.released.is_empty() {
+            rows.push((tr!("Released"), d.released.clone(), false));
+            if let Some(year) = d.released.rsplit(' ').next() {
+                album_line = if album_line.is_empty() { year.to_string() } else { format!("{album_line} \u{00b7} {year}") };
+            }
+        }
+        if !d.label.is_empty() {
+            rows.push((tr!("Label"), d.label.clone(), false));
+        }
+    }
+    let from = context_name(ctx, t, playlists);
+    if !from.is_empty() {
+        rows.push((tr!("Playing from"), from, true));
+    }
+    (rows, album_line)
+}
+
+fn push_info(
+    weak: &slint::Weak<MainWindow>,
+    last: &Option<PlaybackState>,
+    subject: Option<&Track>,
+    playlists: &[lightify_core::Playlist],
+    next: &[Track],
+    details: Option<&audio_engine::TrackDetails>,
+    related: &[audio_engine::RelatedArtist],
+) {
+    let other = subject.cloned();
+    let Some(t) = other.clone().or_else(|| last.as_ref().and_then(|p| p.track.clone())) else {
+        let _ = weak.upgrade_in_event_loop(|app| {
+            app.set_info_rows(slint::ModelRc::default());
+            app.set_info_related(slint::ModelRc::default());
+            app.set_info_next(slint::ModelRc::default());
+            app.set_info_album_line(slint::SharedString::new());
+        });
+        return;
+    };
+    // "Playing from" belongs to the playing song only.
+    let ctx = if other.is_some() { String::new() } else { last.as_ref().and_then(|p| p.context_uri.clone()).unwrap_or_default() };
+    let (rows, album_line) = info_rows(&t, &ctx, playlists, details);
+    let (title, artist, art_url) = (t.name.clone(), t.artists.clone(), t.album_art.clone());
+    let is_other = other.is_some();
+    let next_rows = build_side_rows(next, "", false);
+    let chips: Vec<(String, String)> = related.iter().map(|a| (a.name.clone(), a.image.clone())).collect();
+    let mut urls: Vec<String> = chips.iter().map(|c| c.1.clone()).filter(|u| !u.is_empty()).collect();
+    if is_other && !art_url.is_empty() {
+        urls.push(art_url.clone());
+    }
+    let _ = weak.upgrade_in_event_loop(move |app| {
+        app.set_info_other(is_other);
+        app.set_info_title(title.into());
+        app.set_info_artist(artist.into());
+        app.set_info_art(if is_other { thumbs::url_image(&art_url) } else { slint::Image::default() });
+        app.set_info_art_url(if is_other { art_url.into() } else { slint::SharedString::new() });
+        let rows: Vec<InfoRow> = rows
+            .into_iter()
+            .map(|(label, value, accent)| InfoRow { label: label.into(), value: value.into(), accent })
+            .collect();
+        let chips: Vec<ArtistChip> = chips
+            .into_iter()
+            .map(|(name, url)| ArtistChip { art: thumbs::url_image(&url), name: name.into(), url: url.into() })
+            .collect();
+        app.set_info_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
+        app.set_info_related(slint::ModelRc::from(Rc::new(slint::VecModel::from(chips))));
+        app.set_info_next(slint::ModelRc::from(Rc::new(slint::VecModel::from(next_rows))));
+        app.set_info_album_line(album_line.into());
+    });
+    thumbs::request_artist_images(weak, urls);
+}
 
 fn current_id(last: &Option<PlaybackState>) -> String {
     last.as_ref().and_then(|p| p.track.as_ref()).map(|t| t.id.clone()).unwrap_or_default()
@@ -13562,6 +14513,12 @@ struct QueueMirror {
     from_spotify: bool,
     /// The track a top-up was last requested on — at most one per track change.
     refill_for: String,
+    /// Built from the engine's own list (a station's songs, named by `trackmeta`), in
+    /// the order the engine plays them. A QUEUE jump into it skips inside that list
+    /// (`skipto`), as for a Spotify window: re-played as a new list it was cut to the
+    /// panel's rows and, with shuffle on, re-shuffled, so the next song was one the
+    /// jump had passed.
+    engine_list: bool,
     /// When this mirror was built, and the track that was playing before the play
     /// that built it (`stale_uri`, empty when none) — see `advance`.
     built_at: std::time::Instant,
@@ -13579,6 +14536,7 @@ impl QueueMirror {
             queued: 0,
             from_spotify: false,
             refill_for: String::new(),
+            engine_list: false,
             built_at: std::time::Instant::now(),
             stale_uri: String::new(),
         }
@@ -13858,14 +14816,17 @@ fn push_downloader_status(weak: &slint::Weak<MainWindow>, text: String, ready: b
     });
 }
 
-/// Ask the bridge how its own Spotify account is doing. Only ever called while the
-/// settings panel is open, so an idle app never cold-starts the bridge.
+/// Show how the downloader's own Spotify account is doing, for the settings panel.
+/// Never starts the bridge: opening Settings is not a reason to run it. With no
+/// bridge up it shows the state the bridge last reported this run, or that it starts
+/// when needed; Connect (or a download) starts it.
 fn spawn_downloader_status(weak: &slint::Weak<MainWindow>) {
     let weak = weak.clone();
     tokio::spawn(async move {
-        match downloader::status().await {
-            Ok(st) => push_downloader_status(&weak, st.summary(), st.spotify_ready, st.login_in_progress),
-            Err(e) => push_downloader_status(&weak, e, false, false),
+        match downloader::status_if_running().await {
+            Some(Ok(st)) => push_downloader_status(&weak, st.summary(), st.spotify_ready, st.login_in_progress),
+            Some(Err(e)) => push_downloader_status(&weak, e, false, false),
+            None => push_downloader_status(&weak, tr!("Not running \u{2014} starts when you download"), false, false),
         }
     });
 }
@@ -14272,6 +15233,10 @@ fn build_bp_rows(tracks: &[BeatportTrack]) -> Vec<BpItem> {
                 format!("{} \u{2022} {}", t.artists, t.label).into()
             },
             selected: false,
+            // The chart's Spotify copy of the song, when it is known (mirror charts put
+            // every row's match in the cache as they load), for the playing mark.
+            uri: lightify_core::beatport_cached_uri(&t.name, &t.artists).unwrap_or_default().into(),
+            ..Default::default()
         })
         .collect()
 }
@@ -14293,6 +15258,18 @@ fn set_bp_genre_selected(weak: &slint::Weak<MainWindow>, idx: usize, label: Stri
     });
 }
 
+/// Keeps the chart kind one the genre offers (Hype 100 only where there is one, and no
+/// release charts), and tells the tab whether to show the Hype button.
+fn bp_fit_kind(weak: &slint::Weak<MainWindow>, genres: &[(String, String)], idx: usize, kind: &mut String) {
+    let slug = genres.get(idx).map(|(_, s)| s.as_str()).unwrap_or_default();
+    let hype_ok = lightify_core::beatport::has_hype(slug);
+    if !lightify_core::beatport::has_chart(slug, kind) {
+        *kind = "tracks".to_string();
+        set_bp_kind(weak, kind.clone());
+    }
+    let _ = weak.upgrade_in_event_loop(move |app| app.set_bp_hype_ok(hype_ok));
+}
+
 fn set_bp_kind(weak: &slint::Weak<MainWindow>, kind: String) {
     let _ = weak.upgrade_in_event_loop(move |app| app.set_bp_kind(kind.into()));
 }
@@ -14305,6 +15282,8 @@ fn push_bp_rows(weak: &slint::Weak<MainWindow>, rows: Vec<BpItem>) {
     let keys: Vec<String> = rows.iter().map(|r| format!("{}\u{1f}{}", r.title, r.sub)).collect();
     let v = list_pushed(SEL_BEATPORT as usize, list_identity(keys.iter().map(|k| k.as_str())));
     let _ = weak.upgrade_in_event_loop(move |app| {
+        let mut rows = rows;
+        mark_bp_rows(&mut rows);
         app.set_bp_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
         list_shown(SEL_BEATPORT as usize, v);
     });
@@ -14835,6 +15814,32 @@ fn track_window_geometry(app: &MainWindow) {
             // off it: the field gives the keyboard up first, which commits what was
             // typed (U6). Clicking a chip, a row or a button never moves the focus in
             // Slint, so without this the value just sat there unapplied.
+            // The mouse's Back / Forward buttons in Local: close the now-playing view,
+            // else step through the views opened (as the header's arrows do).
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: b @ (slint::winit_030::winit::event::MouseButton::Back | slint::winit_030::winit::event::MouseButton::Forward),
+                ..
+            } => {
+                if let Some(a) = weak.upgrade().filter(|a| !a.get_local_mode() && a.get_info_open() && a.get_mini_mode() == "off") {
+                    if matches!(b, slint::winit_030::winit::event::MouseButton::Back) {
+                        a.set_info_open(false);
+                        a.invoke_info_opened(false);
+                        return EventResult::PreventDefault;
+                    }
+                }
+                if let Some(a) = weak.upgrade().filter(|a| a.get_local_mode() && a.get_mini_mode() == "off") {
+                    let back = matches!(b, slint::winit_030::winit::event::MouseButton::Back);
+                    if back && a.get_local_now_open() {
+                        a.set_local_now_open(false);
+                    } else if back {
+                        a.invoke_local_nav_back();
+                    } else {
+                        a.invoke_local_nav_forward();
+                    }
+                    return EventResult::PreventDefault;
+                }
+            }
             WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
                 if let Some(a) = weak.upgrade().filter(|a| a.get_local_len_away()) {
                     a.invoke_hand_back_focus();
@@ -15710,6 +16715,11 @@ fn set_search_drill(weak: &slint::Weak<MainWindow>, on: bool, title: String) {
         }
         app.set_search_drilled(on);
         app.set_search_drill_title(title.into());
+        // Whatever opens next (an album, another artist, the results) starts without
+        // the last artist's "Fans also like" row; an artist page gets its own later.
+        app.set_artist_related(slint::ModelRc::from(Rc::new(slint::VecModel::from(Vec::<ArtistChip>::new()))));
+        app.set_artist_portrait_url(Default::default());
+        app.set_artist_portrait(Default::default());
         if !on {
             app.set_search_tracks(slint::ModelRc::from(Rc::new(slint::VecModel::from(
                 Vec::<Trk>::new(),
@@ -15717,6 +16727,27 @@ fn set_search_drill(weak: &slint::Weak<MainWindow>, on: bool, title: String) {
             app.set_search_tracks_more(false);
         }
     });
+}
+
+/// Show the open artist page's "Fans also like" row and portrait; their images load
+/// in the background (`thumbs::request_artist_images`).
+fn push_artist_extras(weak: &slint::Weak<MainWindow>, related: &[audio_engine::RelatedArtist], portrait: &str) {
+    let mut urls: Vec<String> = related.iter().map(|a| a.image.clone()).filter(|u| !u.is_empty()).collect();
+    if !portrait.is_empty() {
+        urls.push(portrait.to_string());
+    }
+    let chips: Vec<(String, String)> = related.iter().map(|a| (a.name.clone(), a.image.clone())).collect();
+    let portrait = portrait.to_string();
+    let _ = weak.upgrade_in_event_loop(move |app| {
+        let rows: Vec<ArtistChip> = chips
+            .into_iter()
+            .map(|(name, url)| ArtistChip { art: thumbs::url_image(&url), name: name.into(), url: url.into() })
+            .collect();
+        app.set_artist_related(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
+        app.set_artist_portrait(thumbs::url_image(&portrait));
+        app.set_artist_portrait_url(portrait.into());
+    });
+    thumbs::request_artist_images(weak, urls);
 }
 
 /// Return the search tab from a drilled playlist/album/artist to the flat results
@@ -15933,6 +16964,7 @@ fn push_search_tracks(weak: &slint::Weak<MainWindow>, tracks: &[Track]) {
         let mut rows = rows;
         let shown: Vec<Trk> = app.get_search_tracks().iter().collect();
         carry_marks(&shown, &mut rows, |r| r.selected, |r, on| r.selected = on, |a, b| a.uri == b.uri);
+        mark_trk_rows(&mut rows);
         app.set_search_tracks(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
         list_shown(SEL_SEARCH_DRILL as usize, v);
     });
@@ -16632,6 +17664,20 @@ async fn queue_after_clear(session: &mut Session, playing_uri: &str) -> Option<V
     None
 }
 
+/// Ask the engine for the details of a station's songs (`trackmeta`), to show them in
+/// QUEUE; `current` is the song the station follows. Returns what to match the answer
+/// against. Nothing to ask for without the engine.
+fn request_station_meta(seq: &mut u64, current: &str, hand: Vec<Track>, uris: &[String]) -> Option<(u64, String, Vec<Track>)> {
+    if uris.is_empty() || !engine::running() {
+        return None;
+    }
+    *seq += 1;
+    const STATION_META_MAX: usize = 100;
+    let uris: Vec<&String> = uris.iter().take(STATION_META_MAX).collect();
+    engine::send(&serde_json::json!({ "cmd": "trackmeta", "uris": uris, "seq": *seq }).to_string());
+    Some((*seq, current.to_string(), hand))
+}
+
 async fn start_station(weak: &slint::Weak<MainWindow>, seed_uri: &str) {
     if !seed_uri.starts_with("spotify:track:") {
         set_status(weak, tr!("Start station needs a Spotify track"));
@@ -16671,6 +17717,9 @@ const FOLLOW_ARTIST_NOTE: &str = lightify_i18n::tr_noop!(
     "Follow artist needs the user-follow-modify scope, which this token doesn\u{2019}t carry");
 
 const ALREADY_SAVED_NOTE: &str = lightify_i18n::tr_noop!("This playlist is already in your library");
+
+const NO_OWN_PLAYLISTS_NOTE: &str = lightify_i18n::tr_noop!(
+    "Spotify only lets you add to playlists you made (or collaborative ones) \u{2014} pick \u{201c}New playlist\u{2026}\u{201d}");
 
 /// One built menu row: what it says, how it reads, and what it runs.
 struct CtxItem {
@@ -16738,6 +17787,41 @@ fn resolve_track_row(view: &[usize], tracks: &[Track], row: usize, uri: &str) ->
     view.iter().position(|&k| tracks.get(k).is_some_and(|t| t.uri == uri))
 }
 
+/// "Go to artist" rows for a track: one per credited artist (at most three), each
+/// opening that artist's page. Names come from the track's credit line, which lists
+/// them in `artist_ids` order; when the two don't line up, the first artist only.
+fn artist_items(t: &Track) -> Vec<CtxItem> {
+    const MAX: usize = 3;
+    let ids: Vec<&String> = t.artist_ids.iter().filter(|i| !i.is_empty()).collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<&str> = t.artists.split(", ").map(str::trim).collect();
+    let pairs: Vec<(String, String)> = if names.len() == ids.len() {
+        ids.iter().zip(names).map(|(i, n)| ((*i).clone(), n.to_string())).collect()
+    } else {
+        vec![(ids[0].clone(), names.first().copied().unwrap_or_default().to_string())]
+    };
+    if pairs.len() == 1 {
+        let (id, name) = pairs.into_iter().next().unwrap_or_default();
+        return vec![CtxItem::new(tr!("Go to artist"), Cmd::OpenArtist { id, name })];
+    }
+    pairs
+        .into_iter()
+        .take(MAX)
+        .map(|(id, name)| CtxItem::new(tr!("Go to {}", name), Cmd::OpenArtist { id, name }))
+        .collect()
+}
+
+/// "Song info": the info page on this song (or, from the now-playing menu, the one
+/// playing, which it then follows).
+fn info_item(t: &Track, playing: bool) -> Option<CtxItem> {
+    if t.uri.is_empty() {
+        return None;
+    }
+    Some(CtxItem::new(tr!("Song info"), Cmd::InfoShow(if playing { None } else { Some(Box::new(t.clone())) })))
+}
+
 /// A drilled track row menu — ports `buildSpotifyTrackMenu` (`app.js:1205`).
 /// The optional "Like" row is deliberately absent: the original only adds it in
 /// *search* containers (`buildSearchTrackMenu`), not in the library list.
@@ -16746,6 +17830,8 @@ fn track_row_menu(row: usize, t: &Track) -> Vec<CtxItem> {
     if !t.uri.is_empty() {
         items.push(CtxItem::new(tr!("Add to queue"), Cmd::QueueTrack { row, uri: t.uri.clone() }));
     }
+    items.extend(artist_items(t));
+    items.extend(info_item(t, false));
     if !t.id.is_empty() {
         items.push(CtxItem::new(tr!("Share"), Cmd::ShareTrack(row)));
         items.push(CtxItem::new(tr!("Start station"), Cmd::StationFromUri(t.uri.clone())));
@@ -16763,10 +17849,14 @@ fn track_row_menu(row: usize, t: &Track) -> Vec<CtxItem> {
 /// A search *track* row — `buildSearchTrackMenu` (`app.js:1235`). Same as the
 /// library track menu plus a "Like" row, which the original shows only when the
 /// track is NOT already saved (it asks `cmd_check_liked` first; so do we).
-fn search_track_menu(row: usize, uri: &str, id: &str, show_like: bool) -> Vec<CtxItem> {
+fn search_track_menu(row: usize, uri: &str, id: &str, show_like: bool, t: Option<&Track>) -> Vec<CtxItem> {
     let mut items = vec![CtxItem::new(tr!("Play"), Cmd::OpenSearch(row))];
     if !uri.is_empty() {
         items.push(CtxItem::new(tr!("Add to queue"), Cmd::QueueSearchTrack(row)));
+    }
+    if let Some(t) = t {
+        items.extend(artist_items(t));
+        items.extend(info_item(t, false));
     }
     if !id.is_empty() {
         if show_like {
@@ -16888,12 +17978,18 @@ async fn playlist_page_retrying(session: &mut Session, id: &str, offset: u32) ->
 }
 
 /// A Beatport chart row — `app.js:3489`.
-fn beatport_row_menu(row: usize) -> Vec<CtxItem> {
-    vec![
+/// `matched` is the row's Spotify copy when the match cache knows it ("Go to artist").
+fn beatport_row_menu(row: usize, matched: Option<&Track>) -> Vec<CtxItem> {
+    let mut items = vec![
         CtxItem::new(tr!("Play"), Cmd::BpPlay(row)),
         CtxItem::new(tr!("Add to queue"), Cmd::BpQueue(row)),
-        CtxItem::new(tr!("Download"), Cmd::DownloadBeatportRow(row)),
-    ]
+    ];
+    if let Some(t) = matched {
+        items.extend(artist_items(t));
+        items.extend(info_item(t, false));
+    }
+    items.push(CtxItem::new(tr!("Download"), Cmd::DownloadBeatportRow(row)));
+    items
 }
 
 /// `buildBeatportSelectionMenu` (`app.js:4020`).
@@ -16922,6 +18018,8 @@ fn now_playing_menu(t: &Track) -> Vec<CtxItem> {
     if !t.uri.is_empty() {
         items.push(CtxItem::new(tr!("Add to queue"), Cmd::AddQueue));
     }
+    items.extend(artist_items(t));
+    items.extend(info_item(t, true));
     if !t.id.is_empty() {
         items.push(CtxItem::new(tr!("Share"), Cmd::ShareCurrentTrack));
         items.push(CtxItem::new(tr!("Start station"), Cmd::StationFromUri(t.uri.clone())));
@@ -16943,6 +18041,8 @@ fn search_drill_menu(row: usize, t: &Track) -> Vec<CtxItem> {
     if !t.uri.is_empty() {
         items.push(CtxItem::new(tr!("Add to queue"), Cmd::QueueSearchDrillTrack(row)));
     }
+    items.extend(artist_items(t));
+    items.extend(info_item(t, false));
     if !t.id.is_empty() {
         items.push(CtxItem::new(tr!("Share"), Cmd::ShareSearchDrillTrack(row)));
         items.push(CtxItem::new(tr!("Start station"), Cmd::StationFromUri(t.uri.clone())));
@@ -16963,6 +18063,8 @@ fn sidebar_row_menu(row: usize, t: &Track) -> Vec<CtxItem> {
     if !t.uri.is_empty() {
         items.push(CtxItem::new(tr!("Add to queue"), Cmd::SidebarQueueRow(row)));
     }
+    items.extend(artist_items(t));
+    items.extend(info_item(t, false));
     if !t.id.is_empty() {
         items.push(CtxItem::new(tr!("Share"), Cmd::ShareSidebarTrack(row)));
         items.push(CtxItem::new(tr!("Start station"), Cmd::StationFromUri(t.uri.clone())));
@@ -17306,6 +18408,10 @@ struct Snapshot {
     ctx: Option<String>,
 }
 
+/// `--shot-search-drill … artist`: the artist page's extras (related artists, portrait)
+/// as the engine would answer them, read on a bare session.
+static SHOT_ARTIST: std::sync::Mutex<Option<(Vec<audio_engine::RelatedArtist>, String)>> = std::sync::Mutex::new(None);
+
 /// Like fetch_snapshot but switched to the Search tab with results for `query`.
 /// `--shot-search`'s query and filter, so the render shows them in the box and chips.
 static SHOT_SEARCH: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
@@ -17323,6 +18429,7 @@ static SHOT_LOCAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new(
 /// `--shot-lava <variant>[@secs]`, as `SHOT_LOCAL`.
 static SHOT_LAVA: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static SHOT_BP_QUEUE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static SHOT_INFO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 async fn fetch_search_snapshot(query: &str, filter: &str) -> Snapshot {
     let mut base = fetch_snapshot().await;
@@ -17503,6 +18610,22 @@ async fn fetch_search_drill_snapshot(query: &str, artist: bool) -> Snapshot {
                             a.name
                         ),
                     };
+                    // What the engine adds on the live page: top tracks first, the
+                    // "Fans also like" row and the portrait.
+                    if let Ok(sess) = audio_engine::bare_session().await {
+                        if let Ok(info) = audio_engine::artist_info(&sess, &a.id).await {
+                            let mut merged = info.top.clone();
+                            lightify_core::append_new_songs(&mut merged, std::mem::take(&mut tracks));
+                            tracks = merged;
+                            let mut urls: Vec<String> = info.related.iter().map(|r| r.image.clone()).collect();
+                            urls.push(info.portrait.clone());
+                            thumbs::prefetch_urls(&urls).await;
+                            if let Ok(mut g) = SHOT_ARTIST.lock() {
+                                *g = Some((info.related, info.portrait));
+                            }
+                        }
+                        sess.shutdown();
+                    }
                     base.search_drill = Some((a.name, tracks));
                 }
             } else if let Some(pl) = res.playlists.first().cloned() {
@@ -17793,6 +18916,7 @@ fn apply_snapshot(app: &MainWindow, snap: &Snapshot) {
         app.set_bp_genre_idx(*idx as i32);
         app.set_bp_genre_label(genres.get(*idx).map(|(n, _)| n.clone()).unwrap_or_default().into());
         app.set_bp_kind(kind.clone().into());
+        app.set_bp_hype_ok(lightify_core::beatport::has_hype(genres.get(*idx).map(|(_, s)| s.as_str()).unwrap_or("")));
         app.set_bp_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(build_bp_rows(tracks)))));
         app.set_bp_status(
             lightify_i18n::trn!(
@@ -17844,6 +18968,18 @@ fn apply_snapshot(app: &MainWindow, snap: &Snapshot) {
         app.set_tab(1);
         app.set_search_drilled(true);
         app.set_search_drill_title(title.clone().into());
+        if let Some((related, portrait)) = SHOT_ARTIST.lock().ok().and_then(|g| g.clone()) {
+            let mut urls: Vec<String> = related.iter().map(|r| r.image.clone()).collect();
+            urls.push(portrait.clone());
+            thumbs::seed_urls_from_disk(&urls);
+            let chips: Vec<ArtistChip> = related
+                .iter()
+                .map(|r| ArtistChip { name: r.name.clone().into(), url: r.image.clone().into(), art: thumbs::url_image(&r.image) })
+                .collect();
+            app.set_artist_related(slint::ModelRc::from(Rc::new(slint::VecModel::from(chips))));
+            app.set_artist_portrait(thumbs::url_image(&portrait));
+            app.set_artist_portrait_url(portrait.into());
+        }
         let rows: Vec<Trk> = tracks
             .iter()
             .map(|t| Trk {
@@ -17881,11 +19017,11 @@ fn apply_snapshot(app: &MainWindow, snap: &Snapshot) {
                     k if k.starts_with("search") => {
                         app.set_tab(1);
                         let rows = vec![
-                            SearchRow { name: "Midnight City".into(), sub: "Song \u{2022} M83".into(), kind: "track".into(), selected: false, art: Default::default(), meta: Default::default() },
-                            SearchRow { name: "Outro".into(), sub: "Song \u{2022} M83".into(), kind: "track".into(), selected: false, art: Default::default(), meta: Default::default() },
-                            SearchRow { name: "Hurry Up, We\u{2019}re Dreaming".into(), sub: "Album \u{2022} M83".into(), kind: "album".into(), selected: false, art: Default::default(), meta: Default::default() },
-                            SearchRow { name: "This Is M83".into(), sub: "Playlist \u{2022} 52 tracks".into(), kind: "playlist".into(), selected: false, art: Default::default(), meta: Default::default() },
-                            SearchRow { name: "M83".into(), sub: "Artist".into(), kind: "artist".into(), selected: false, art: Default::default(), meta: Default::default() },
+                            SearchRow { name: "Midnight City".into(), sub: "Song \u{2022} M83".into(), kind: "track".into(), selected: false, art: Default::default(), meta: Default::default(), ..Default::default() },
+                            SearchRow { name: "Outro".into(), sub: "Song \u{2022} M83".into(), kind: "track".into(), selected: false, art: Default::default(), meta: Default::default(), ..Default::default() },
+                            SearchRow { name: "Hurry Up, We\u{2019}re Dreaming".into(), sub: "Album \u{2022} M83".into(), kind: "album".into(), selected: false, art: Default::default(), meta: Default::default(), ..Default::default() },
+                            SearchRow { name: "This Is M83".into(), sub: "Playlist \u{2022} 52 tracks".into(), kind: "playlist".into(), selected: false, art: Default::default(), meta: Default::default(), ..Default::default() },
+                            SearchRow { name: "M83".into(), sub: "Artist".into(), kind: "artist".into(), selected: false, art: Default::default(), meta: Default::default(), ..Default::default() },
                         ];
                         let len = rows.len();
                         app.set_search_results(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
@@ -17906,6 +19042,7 @@ fn apply_snapshot(app: &MainWindow, snap: &Snapshot) {
                                 title: format!("{i}. Chart Track {i}").into(),
                                 sub: format!("Artist {i} \u{2022} Label").into(),
                                 selected: false,
+                                ..Default::default()
                             })
                             .collect();
                         let len = rows.len();
@@ -18064,6 +19201,55 @@ fn render_to_png(path: &str, w: u32, h: u32, snap: Option<Snapshot>) {
         app.set_update_version("2.3.5".into());
         app.set_update_progress(0.42);
         app.set_settings_open(!closed);
+    }
+    if SHOT_INFO.load(std::sync::atomic::Ordering::Relaxed) {
+        let mk = |name: &str, artists: &str, album: &str, ms: u64| Track {
+            id: String::new(),
+            name: name.into(),
+            artists: artists.into(),
+            artist_ids: Vec::new(),
+            album: album.into(),
+            album_id: String::new(),
+            duration_ms: ms,
+            uri: String::new(),
+            album_art: String::new(),
+            added_at: None,
+            is_playable: true,
+        };
+        let t = mk("Glue", "Bicep", "Bicep", 269_000);
+        let pl = vec![lightify_core::Playlist {
+            id: "p1".into(),
+            name: "Late night electronic".into(),
+            tracks: 40,
+            owner: String::new(),
+            uri: "spotify:playlist:p1".into(),
+            image: String::new(),
+            owner_id: String::new(),
+            collaborative: false,
+        }];
+        let d = audio_engine::TrackDetails { number: 4, disc: 1, discs: 1, album_tracks: 15, released: "1 Sep 2017".into(), label: "Ninja Tune".into() };
+        let (rows, album_line) = info_rows(&t, "spotify:playlist:p1", &pl, Some(&d));
+        let rows: Vec<InfoRow> = rows.into_iter().map(|(label, value, accent)| InfoRow { label: label.into(), value: value.into(), accent }).collect();
+        let chips: Vec<ArtistChip> = ["Bonobo", "O'Flynn", "SOARR", "Floating Points", "Ross From Friends", "Four Tet"]
+            .iter()
+            .map(|n| ArtistChip { name: (*n).into(), ..Default::default() })
+            .collect();
+        let next: Vec<Track> = [
+            ("Atlas", "Bicep", 269_000u64), ("Kerala", "Bonobo", 290_000), ("Cold Little Heart", "Michael Kiwanuka", 598_000),
+            ("Flying Nimbus", "Genshin", 192_000), ("Empty Clips", "Soudiere", 192_000), ("Pounds", "SECRET TAPES, BACKWHEN", 144_000),
+            ("Opal", "Four Tet", 301_000), ("Apricots", "Bicep", 312_000), ("Linger", "Rose Rose", 205_000),
+            ("Sundial", "Cool Company", 233_000), ("Night Swim", "Patawawa", 251_000), ("Halcyon", "Rumorous", 287_000),
+        ]
+        .iter()
+        .map(|(n, a, ms)| mk(n, a, "", *ms))
+        .collect();
+        app.set_track_name("Glue".into());
+        app.set_track_artist("Bicep".into());
+        app.set_info_rows(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
+        app.set_info_related(slint::ModelRc::from(Rc::new(slint::VecModel::from(chips))));
+        app.set_info_next(slint::ModelRc::from(Rc::new(slint::VecModel::from(build_side_rows(&next, "", false)))));
+        app.set_info_album_line(album_line.into());
+        app.set_info_open(true);
     }
     let bq = SHOT_BP_QUEUE.load(std::sync::atomic::Ordering::Relaxed);
     if bq > 0 {
@@ -18286,7 +19472,7 @@ mod tests {
         assert!(!is_double_press(None, (t0, 100.0, 10.0), lim, 2.0), "a first press is never a double");
     }
     use super::{
-        active_source, another_device_active, beatport_row_menu, beatport_selection_menu,
+        active_source, another_device_active, artist_items, beatport_row_menu, beatport_selection_menu,
         build_dl_rows, cmp_display_text, command_match_score, context_playlist_id, download_row_menu, Cmd,
         QueueMirror, PersistedQueue, queue_restore_point, restart_up_next, streaming_account_problem, plan_is_premium,
         downloader, is_subsequence, menu_width, next_sidebar_mode,
@@ -18307,6 +19493,8 @@ mod tests {
             owner: String::new(),
             uri: format!("spotify:playlist:{id}"),
             image: String::new(),
+            owner_id: String::new(),
+            collaborative: false,
         }
     }
 
@@ -18509,15 +19697,15 @@ mod tests {
     fn search_menus_match_the_original() {
         // buildSearchTrackMenu = the track menu, with "Like" only when NOT saved.
         assert_eq!(
-            labels(&search_track_menu(0, "spotify:track:x", "x", true)),
+            labels(&search_track_menu(0, "spotify:track:x", "x", true, None)),
             ["Play", "Add to queue", "Like", "Share", "Start station", "Download"]
         );
         assert_eq!(
-            labels(&search_track_menu(0, "spotify:track:x", "x", false)),
+            labels(&search_track_menu(0, "spotify:track:x", "x", false, None)),
             ["Play", "Add to queue", "Share", "Start station", "Download"]
         );
         // A track with no id offers only what works without one.
-        assert_eq!(labels(&search_track_menu(0, "spotify:track:x", "", true)), ["Play", "Add to queue"]);
+        assert_eq!(labels(&search_track_menu(0, "spotify:track:x", "", true, None)), ["Play", "Add to queue"]);
         assert_eq!(
             labels(&search_playlist_menu(0)),
             ["Play", "Add to queue", "Show tracks", "Save playlist", "Download"]
@@ -18530,7 +19718,7 @@ mod tests {
         }
         // "Download" was the last dimmed row here; it runs for real now that the
         // OnTheSpot bridge is in the shell (`src/downloader.rs`).
-        let menu = search_track_menu(0, "spotify:track:x", "x", false);
+        let menu = search_track_menu(0, "spotify:track:x", "x", false, None);
         let muted: Vec<&str> =
             menu.iter().filter(|i| i.muted).map(|i| i.label.as_str()).collect();
         assert!(muted.is_empty(), "unexpected dimmed rows: {muted:?}");
@@ -18538,7 +19726,7 @@ mod tests {
 
     #[test]
     fn beatport_and_sidebar_menus_match_the_original() {
-        assert_eq!(labels(&beatport_row_menu(0)), ["Play", "Add to queue", "Download"]);
+        assert_eq!(labels(&beatport_row_menu(0, None)), ["Play", "Add to queue", "Download"]);
         assert_eq!(
             labels(&beatport_selection_menu(4)),
             ["Play 4 selected", "Add 4 to queue", "Create playlist from selection"]
@@ -18557,7 +19745,7 @@ mod tests {
         let bare = Track { id: String::new(), uri: String::new(), ..menu_trk("q2", true) };
         assert_eq!(
             labels(&sidebar_row_menu(0, &full)),
-            ["Play", "Add to queue", "Share", "Start station", "Download"]
+            ["Play", "Add to queue", "Song info", "Share", "Start station", "Download"]
         );
         assert_eq!(labels(&sidebar_row_menu(0, &bare)), ["Play"]);
         // The now-playing menu is buildSpotifyTrackMenu against the playing track, so
@@ -18566,11 +19754,22 @@ mod tests {
         with_artist.artist_ids = vec!["a1".into()];
         assert_eq!(
             labels(&now_playing_menu(&with_artist)),
-            ["Play", "Add to queue", "Share", "Start station", "Follow artist", "Download"]
+            ["Play", "Add to queue", "Go to artist", "Song info", "Share", "Start station", "Follow artist", "Download"]
         );
+        // One row per credited artist when the credit line lines up with the ids.
+        let mut duo = menu_trk("d", true);
+        duo.artists = "Bicep, Clara La San".into();
+        duo.artist_ids = vec!["a1".into(), "a2".into()];
+        let rows = artist_items(&duo);
+        assert_eq!(labels(&rows), ["Go to Bicep", "Go to Clara La San"]);
+        assert!(matches!(&rows[1].cmd, Cmd::OpenArtist { id, name } if id == "a2" && name == "Clara La San"));
+        // A name with a comma in it: the first artist only, rather than a wrong pairing.
+        duo.artists = "Earth, Wind & Fire".into();
+        duo.artist_ids = vec!["a1".into()];
+        assert_eq!(labels(&artist_items(&duo)), ["Go to artist"]);
         assert_eq!(
             labels(&now_playing_menu(&menu_trk("np", true))),
-            ["Play", "Add to queue", "Share", "Start station", "Download"]
+            ["Play", "Add to queue", "Song info", "Share", "Start station", "Download"]
         );
         // Both were dimmed once: "Start station" became real when the shell learned
         // the engine's autoplay commands, and "Download" when the OnTheSpot bridge
@@ -18872,7 +20071,7 @@ mod tests {
         assert_eq!(drag_row(SEL_SIDEBAR, 48.0 * 2.0 + 5.0, 10), 2);
         assert_eq!(drag_row(SEL_BEATPORT, 46.0 * 7.0, 10), 7);
         // Search mixes heights: header 36, top 96, hits 52.
-        let mk = |kind: &str| SearchRow { name: "".into(), sub: "".into(), kind: kind.into(), selected: false, art: "".into(), meta: "".into() };
+        let mk = |kind: &str| SearchRow { kind: kind.into(), ..Default::default() };
         let rows = vec![mk("top"), mk("header"), mk("track"), mk("track"), mk("header"), mk("artist")];
         let tops = search_row_tops(&rows);
         assert_eq!(tops, vec![0.0, 96.0, 132.0, 184.0, 236.0, 272.0]);

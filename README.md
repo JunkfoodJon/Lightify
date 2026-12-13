@@ -36,7 +36,7 @@ isn't code-signed yet, so Windows SmartScreen may say the publisher is unknown; 
 PowerShell and compare:
 
 ```powershell
-Get-FileHash .\Lightify_2.3.22_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Lightify_2.3.29_x64-setup.exe -Algorithm SHA256
 ```
 
 If you'd rather not trust a prebuilt file, [build it yourself](#build-from-source).

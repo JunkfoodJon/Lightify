@@ -1,6 +1,6 @@
 [package]
 name = "lightify-shell"
-version = "2.3.22"
+version = "2.3.29"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 description = "Tier 2 spike: native Slint UI shell for Lightify (software renderer, no WebView2)."
